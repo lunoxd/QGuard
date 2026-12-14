@@ -1,0 +1,1130 @@
+//! Replay real-world datasets through QGuard's detection and AI alerts.
+//!
+//! A dataset is loaded from Hugging Face (datasets-server API), a CSV link, a CSV
+//! inside a zip, or a local file. Rows are played back in order. Each watched
+//! reading gets a normal range learned from the first rows (mean ± 3σ). A reading
+//! that stays outside its range, or a row the dataset itself labels as a failure,
+//! raises an alert. The AI (via Rapid Router) writes the alert, and a macOS
+//! notification is sent.
+
+use std::collections::VecDeque;
+use std::io::Read as _;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::knowledge::FAILURE_MODES;
+use crate::llm::{self, ChatMessage, LlmConfig};
+use crate::theme::Level;
+
+// ---------------------------------------------------------------- sources
+
+#[derive(Clone, Debug)]
+pub enum Source {
+    HuggingFace { dataset: String, config: String, split: String, filter: Option<String> },
+    /// http(s) link or local path to a CSV, or to a zip holding the CSV.
+    File { location: String, zip_member: Option<String> },
+}
+
+impl Source {
+    pub fn describe(&self) -> String {
+        match self {
+            Source::HuggingFace { dataset, split, filter, .. } => match filter {
+                Some(f) => format!("huggingface.co/datasets/{dataset} ({split}, where {f})"),
+                None => format!("huggingface.co/datasets/{dataset} ({split})"),
+            },
+            Source::File { location, zip_member: Some(m) } => format!("{location} → {m}"),
+            Source::File { location, .. } => location.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Op {
+    AtLeast,
+    AtMost,
+    Equals,
+}
+
+impl Op {
+    pub const ALL: [Op; 3] = [Op::Equals, Op::AtLeast, Op::AtMost];
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Op::AtLeast => "≥",
+            Op::AtMost => "≤",
+            Op::Equals => "=",
+        }
+    }
+    fn test(self, v: f64, target: f64) -> bool {
+        match self {
+            Op::AtLeast => v >= target,
+            Op::AtMost => v <= target,
+            Op::Equals => (v - target).abs() < 1e-9,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FailureRule {
+    pub column: String,
+    pub op: Op,
+    pub value: f64,
+    /// What a matching row means, e.g. "Air leak reported by the operator".
+    pub label: String,
+    /// Extra columns to show with the alert, e.g. failure sub-types.
+    pub detail_columns: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Transform {
+    Scale(f64),
+    /// Values below 0.01 are taken as seconds and turned into µs; larger ones are already µs.
+    AutoMicros,
+}
+
+impl Transform {
+    fn apply(self, v: f64) -> f64 {
+        match self {
+            Transform::Scale(k) => v * k,
+            Transform::AutoMicros => {
+                if v.abs() < 0.01 { v * 1e6 } else { v }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WatchSpec {
+    pub column: String,
+    pub label: String,
+    pub unit: String,
+    pub transform: Transform,
+}
+
+impl WatchSpec {
+    pub fn plain(column: &str) -> Self {
+        Self { column: column.into(), label: column.into(), unit: String::new(), transform: Transform::Scale(1.0) }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct XAxis {
+    pub column: Option<String>,
+    pub label: String,
+    /// x = (value − first value) × scale; with no column, value is the row number.
+    pub scale: f64,
+}
+
+/// Everything needed to fetch a dataset and replay it.
+#[derive(Clone, Debug)]
+pub struct Setup {
+    pub title: String,
+    pub component: String,
+    pub expect: String,
+    pub about: String,
+    pub source: Source,
+    pub max_rows: usize,
+    /// Rows to skip before keeping any (after filtering).
+    pub skip_rows: usize,
+    pub row_filter: Option<(String, f64)>,
+    /// Text column to sort rows by (e.g. a timestamp), Hugging Face sources only.
+    pub sort_by: Option<String>,
+    pub rename: Vec<(String, String)>,
+    pub x: XAxis,
+    pub watch: Vec<WatchSpec>,
+    pub failure: Option<FailureRule>,
+    /// Rows used to learn normal ranges; no alerts are raised during them.
+    pub baseline_rows: usize,
+}
+
+pub fn presets() -> Vec<Setup> {
+    let w = |column: &str, label: &str, unit: &str, k: f64| WatchSpec {
+        column: column.into(),
+        label: label.into(),
+        unit: unit.into(),
+        transform: Transform::Scale(k),
+    };
+    vec![
+        Setup {
+            title: "IBM quantum processor: T1 drift on ibm_fez qubit 0".into(),
+            component: "Quantum processing unit".into(),
+            expect: "Healthy".into(),
+            about: "Real calibration history from IBM's ibm_fez processor (phanerozoic/qiskit-calibration-drift): \
+                    the T1 relaxation time of qubit 0 each time IBM re-measured it, with the geomagnetic Kp index \
+                    at that moment. T1 drops are the qubit losing coherence; space weather and cosmic rays are one \
+                    suspected cause. The dataset's own failure flag (is_failure_ceiling) raises an alert too."
+                .into(),
+            source: Source::HuggingFace {
+                dataset: "phanerozoic/qiskit-calibration-drift".into(),
+                config: "default".into(),
+                split: "train".into(),
+                filter: Some("\"backend\"='ibm_fez' AND \"property\"='T1' AND \"qubit_a\"=0".into()),
+            },
+            max_rows: 400,
+            skip_rows: 0,
+            row_filter: None,
+            sort_by: Some("observed_time".into()),
+            rename: vec![],
+            x: XAxis { column: None, label: "measurement".into(), scale: 1.0 },
+            watch: vec![
+                WatchSpec {
+                    column: "value".into(),
+                    label: "T1, qubit 0".into(),
+                    unit: "µs".into(),
+                    transform: Transform::AutoMicros,
+                },
+                w("kp_index", "Geomagnetic Kp index", "", 1.0),
+            ],
+            failure: Some(FailureRule {
+                column: "is_failure_ceiling".into(),
+                op: Op::Equals,
+                value: 1.0,
+                label: "IBM flagged the calibration as at its failure ceiling".into(),
+                detail_columns: vec![],
+            }),
+            baseline_rows: 60,
+        },
+        Setup {
+            title: "Dilution refrigerator: Leeds DR-200 at base temperature".into(),
+            component: "Dilution refrigerator".into(),
+            expect: "Real warming episodes".into(),
+            about: "Real log from an Oxford Instruments dilution refrigerator at the University of Leeds \
+                    (doi 10.5518/1164, CC-BY 4.0), one reading every 30 s. The mixing chamber sits near 80 mK, \
+                    then warms several times to about 90 mK while terahertz radiation is delivered into the \
+                    cryostat during experiments."
+                .into(),
+            source: Source::File {
+                location: "https://archive.researchdata.leeds.ac.uk/1034/3/Cryostat_Temperature_logs.zip".into(),
+                zip_member: Some("Cryostat Temperature logs/log 210614 132824.csv".into()),
+            },
+            max_rows: 5000,
+            skip_rows: 7700,
+            row_filter: None,
+            sort_by: None,
+            rename: vec![],
+            x: XAxis { column: Some("Time(secs)".into()), label: "hours".into(), scale: 1.0 / 3600.0 },
+            watch: vec![
+                w("MC RuO2 T(K)", "Mixing chamber", "mK", 1000.0),
+                w("Still T(K)", "Still", "K", 1.0),
+                w("PT2 Plate T(K)", "4 K plate", "K", 1.0),
+                w("P3 Still (mbar)", "Still pressure", "mbar", 1.0),
+            ],
+            failure: None,
+            baseline_rows: 450,
+        },
+        Setup {
+            title: "Compressor: MetroPT-3 air leak (Porto metro)".into(),
+            component: "Cryogenic compressor".into(),
+            expect: "Real failure".into(),
+            about: "Real sensor data from the air compressor of a Porto metro train (MetroPT-3, CC-BY 4.0, \
+                    via knoveleng/metropt-tsad), one reading every 10 s. It is not a cryogenic compressor, \
+                    but it fails the same way: the operator reported an air leak, labelled in the data. \
+                    Watch pressures, oil temperature and motor current before and during the leak."
+                .into(),
+            source: Source::File {
+                location: "https://huggingface.co/datasets/knoveleng/metropt-tsad/resolve/main/MetroPT-TSB/001_MetroPT_id_1_air1-M3_tr_20000_1st_34328.csv".into(),
+                zip_member: None,
+            },
+            max_rows: 15000,
+            skip_rows: 28000,
+            row_filter: None,
+            sort_by: None,
+            rename: [
+                ("c0", "TP2"), ("c1", "TP3"), ("c2", "H1"), ("c3", "DV_pressure"), ("c4", "Reservoirs"),
+                ("c5", "Oil_temperature"), ("c6", "Motor_current"), ("c7", "COMP"), ("c8", "DV_eletric"),
+                ("c9", "Towers"), ("c10", "MPG"), ("c11", "LPS"), ("c12", "Pressure_switch"),
+                ("c13", "Oil_level"), ("c14", "Caudal_impulses"),
+            ]
+            .into_iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect(),
+            x: XAxis { column: None, label: "hours".into(), scale: 10.0 / 3600.0 },
+            watch: vec![
+                w("TP2", "Compressor outlet pressure (TP2)", "bar", 1.0),
+                w("Reservoirs", "Reservoir pressure", "bar", 1.0),
+                w("Oil_temperature", "Oil temperature", "°C", 1.0),
+                w("Motor_current", "Motor current", "A", 1.0),
+            ],
+            failure: Some(FailureRule {
+                column: "Label".into(),
+                op: Op::Equals,
+                value: 1.0,
+                label: "Air leak reported by the operator".into(),
+                detail_columns: vec![],
+            }),
+            baseline_rows: 4000,
+        },
+        Setup {
+            title: "Control electronics: cryogenic HEMT pulse generator".into(),
+            component: "Control electronics".into(),
+            expect: "Characterisation, no failures".into(),
+            about: "Real measurements of qubit-control pulses made by a cryogenic HEMT signal generator \
+                    (Zenodo 12514181, CC-BY 4.0): 1 kHz pulses recorded as the generator is taken through \
+                    nine temperatures. There are no failures in it; use it to see how pulse voltage shifts \
+                    with temperature against a range learned at the first temperature."
+                .into(),
+            source: Source::File {
+                location: "https://zenodo.org/api/records/12514181/files/Temperature_database.csv/content".into(),
+                zip_member: None,
+            },
+            max_rows: 5000,
+            skip_rows: 0,
+            row_filter: Some(("frequency".into(), 1000.0)),
+            sort_by: None,
+            rename: vec![],
+            x: XAxis { column: None, label: "sample".into(), scale: 1.0 },
+            watch: vec![w("voltage", "Pulse voltage", "V", 1.0), w("temperature", "Generator temperature", "K", 1.0)],
+            failure: None,
+            baseline_rows: 500,
+        },
+        Setup {
+            title: "IBM quantum backends: ibm_fez, then ibm_marrakesh".into(),
+            component: "Quantum processing unit".into(),
+            expect: "Processor change".into(),
+            about: "Real calibration averages recorded with 170 test circuits (sahilfarib/quantum-noise-transfer): \
+                    mean T1, T2, readout error and two-qubit (CX) error. The first 85 circuits ran on ibm_fez and \
+                    the rest on ibm_marrakesh, so the readings jump when the processor changes: a check that QGuard \
+                    notices a different machine behaving differently."
+                .into(),
+            source: Source::HuggingFace {
+                dataset: "sahilfarib/quantum-noise-transfer".into(),
+                config: "default".into(),
+                split: "train".into(),
+                filter: None,
+            },
+            max_rows: 200,
+            skip_rows: 0,
+            row_filter: None,
+            sort_by: None,
+            rename: vec![],
+            x: XAxis { column: None, label: "circuit".into(), scale: 1.0 },
+            watch: vec![
+                w("T1_mean", "Mean T1", "µs", 1e6),
+                w("T2_mean", "Mean T2", "µs", 1e6),
+                w("readout_error_mean", "Readout error", "%", 100.0),
+                w("cx_error_mean", "Two-qubit (CX) error", "%", 100.0),
+            ],
+            failure: None,
+            baseline_rows: 40,
+        },
+        Setup {
+            title: "Milling machine: AI4I 2020 labelled failures".into(),
+            component: "Fab equipment".into(),
+            expect: "Labelled failures".into(),
+            about: "AI4I 2020 predictive-maintenance benchmark (UCI, via TinchoARS on Hugging Face). Its authors \
+                    generated it to mirror real machine data. Each row is a machining run; the labels mark \
+                    tool-wear (TWF), heat-dissipation (HDF), power (PWF), overstrain (OSF) and random (RNF) failures."
+                .into(),
+            source: Source::HuggingFace {
+                dataset: "TinchoARS/AI4I-2020-Predictive-Maintenance".into(),
+                config: "default".into(),
+                split: "train".into(),
+                filter: None,
+            },
+            max_rows: 600,
+            skip_rows: 0,
+            row_filter: None,
+            sort_by: None,
+            rename: vec![],
+            x: XAxis { column: Some("UDI".into()), label: "run".into(), scale: 1.0 },
+            watch: vec![
+                w("Process temperature [K]", "Process temperature", "K", 1.0),
+                w("Rotational speed [rpm]", "Spindle speed", "rpm", 1.0),
+                w("Torque [Nm]", "Torque", "N·m", 1.0),
+                w("Tool wear [min]", "Tool wear", "min", 1.0),
+            ],
+            failure: Some(FailureRule {
+                column: "Machine failure".into(),
+                op: Op::Equals,
+                value: 1.0,
+                label: "Machine failure recorded".into(),
+                detail_columns: ["TWF", "HDF", "PWF", "OSF", "RNF"].iter().map(|s| s.to_string()).collect(),
+            }),
+            baseline_rows: 100,
+        },
+    ]
+}
+
+// ---------------------------------------------------------------- loading
+
+pub struct Column {
+    pub name: String,
+    pub values: Vec<f64>,
+}
+
+pub struct Dataset {
+    pub columns: Vec<Column>,
+    pub rows: usize,
+}
+
+impl Dataset {
+    pub fn col(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c.name == name)
+    }
+    pub fn numeric_columns(&self) -> Vec<usize> {
+        (0..self.columns.len())
+            .filter(|&i| self.columns[i].values.iter().any(|v| v.is_finite()))
+            .collect()
+    }
+}
+
+/// Lenient number parsing: "1.2e-3", " 42 ", "300K", "true".
+fn number(s: &str) -> f64 {
+    let t = s.trim().trim_matches('\0').trim();
+    if t.is_empty() {
+        return f64::NAN;
+    }
+    if let Ok(v) = t.parse::<f64>() {
+        return v;
+    }
+    match t.to_ascii_lowercase().as_str() {
+        "true" => return 1.0,
+        "false" => return 0.0,
+        _ => {}
+    }
+    // A number followed by a unit, e.g. "300K".
+    let end = t
+        .char_indices()
+        .take_while(|(_, c)| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+        .last()
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    t[..end].parse().unwrap_or(f64::NAN)
+}
+
+fn http() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .user_agent("QGuard/0.1 (dataset replay)")
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+type Progress = Arc<Mutex<String>>;
+
+fn say(p: &Progress, s: impl Into<String>) {
+    *p.lock().unwrap() = s.into();
+}
+
+/// Rows as (column name, text) tables, before conversion to numbers.
+struct Table {
+    headers: Vec<String>,
+    rows: Vec<Vec<String>>,
+}
+
+fn load_hf(dataset: &str, config: &str, split: &str, filter: Option<&str>, max: usize, sort_by: Option<&str>, p: &Progress) -> Result<Table, String> {
+    #[derive(Deserialize)]
+    struct Feature {
+        name: String,
+    }
+    #[derive(Deserialize)]
+    struct RowWrap {
+        row: serde_json::Map<String, serde_json::Value>,
+    }
+    #[derive(Deserialize)]
+    struct Page {
+        #[serde(default)]
+        features: Vec<Feature>,
+        #[serde(default)]
+        rows: Vec<RowWrap>,
+        #[serde(default)]
+        num_rows_total: Option<usize>,
+        #[serde(default)]
+        error: Option<String>,
+    }
+
+    let client = http()?;
+    let mut headers: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut offset = 0;
+    let mut total = usize::MAX;
+    while offset < max.min(total) {
+        let endpoint = if filter.is_some() { "filter" } else { "rows" };
+        let mut query = vec![
+            ("dataset", dataset.to_string()),
+            ("config", config.to_string()),
+            ("split", split.to_string()),
+            ("offset", offset.to_string()),
+            ("length", 100.min(max - offset).to_string()),
+        ];
+        if let Some(f) = filter {
+            query.push(("where", f.to_string()));
+        }
+        // Large datasets need the server to build an index first: retry while it does.
+        let mut attempt = 0;
+        let page = loop {
+            attempt += 1;
+            let resp = client
+                .get(format!("https://datasets-server.huggingface.co/{endpoint}"))
+                .query(&query)
+                .send()
+                .map_err(|e| format!("could not reach Hugging Face: {e}"))?;
+            let page: Page = resp.json().map_err(|e| format!("unexpected reply from Hugging Face: {e}"))?;
+            match &page.error {
+                Some(e) if (e.contains("loading") || e.contains("not ready") || e.contains("busier")) && attempt < 20 => {
+                    say(p, format!("Hugging Face is preparing the dataset ({e}). Retrying, attempt {attempt} of 20…"));
+                    std::thread::sleep(Duration::from_secs(10));
+                }
+                Some(e) => return Err(format!("Hugging Face: {e}")),
+                None => break page,
+            }
+        };
+        if headers.is_empty() {
+            headers = page.features.iter().map(|f| f.name.clone()).collect();
+        }
+        total = page.num_rows_total.unwrap_or(total);
+        if page.rows.is_empty() {
+            break;
+        }
+        for r in &page.rows {
+            rows.push(
+                headers
+                    .iter()
+                    .map(|h| match r.row.get(h) {
+                        Some(serde_json::Value::String(s)) => s.clone(),
+                        Some(serde_json::Value::Null) | None => String::new(),
+                        Some(v) => v.to_string(),
+                    })
+                    .collect(),
+            );
+        }
+        offset += page.rows.len();
+        say(p, format!("Loaded {offset} of {} rows from Hugging Face…", max.min(total)));
+    }
+    if let Some(key) = sort_by.and_then(|k| headers.iter().position(|h| h == k)) {
+        rows.sort_by(|a, b| a[key].cmp(&b[key]));
+    }
+    Ok(Table { headers, rows })
+}
+
+fn fetch_bytes(location: &str, p: &Progress) -> Result<Vec<u8>, String> {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        say(p, format!("Downloading {location}…"));
+        let resp = http()?.get(location).send().map_err(|e| format!("could not download: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("download failed: {}", resp.status()));
+        }
+        let mut buf = Vec::new();
+        resp.take(400 * 1024 * 1024)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("download interrupted: {e}"))?;
+        Ok(buf)
+    } else {
+        let path = shellexpand_home(location);
+        std::fs::read(&path).map_err(|e| format!("could not read {path}: {e}"))
+    }
+}
+
+fn shellexpand_home(s: &str) -> String {
+    match (s.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+        _ => s.to_string(),
+    }
+}
+
+fn load_file(location: &str, zip_member: Option<&str>, p: &Progress) -> Result<Table, String> {
+    let bytes = fetch_bytes(location, p)?;
+    let is_zip = bytes.starts_with(b"PK\x03\x04");
+    let text_bytes = if is_zip {
+        say(p, "Unpacking…");
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("bad zip: {e}"))?;
+        let name = match zip_member {
+            Some(m) => m.to_string(),
+            None => (0..z.len())
+                .filter_map(|i| z.by_index(i).ok().map(|f| f.name().to_string()))
+                .find(|n| n.to_lowercase().ends_with(".csv"))
+                .ok_or("the zip has no .csv file")?,
+        };
+        let mut f = z.by_name(&name).map_err(|_| format!("{name} is not in the zip"))?;
+        let mut out = Vec::new();
+        f.read_to_end(&mut out).map_err(|e| e.to_string())?;
+        out
+    } else {
+        bytes
+    };
+    say(p, "Reading rows…");
+    // UTF-8, else Latin-1 (instrument logs); drop NUL padding, BOM and old Mac line endings.
+    let text = match String::from_utf8(text_bytes) {
+        Ok(s) => s,
+        Err(e) => e.into_bytes().iter().map(|&b| b as char).collect(),
+    };
+    let text: String = text.chars().filter(|&c| c != '\0' && c != '\u{feff}').collect();
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+
+    let parse = |quoting: bool| -> Vec<Vec<String>> {
+        csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .quoting(quoting)
+            .from_reader(text.as_bytes())
+            .records()
+            .filter_map(|r| r.ok())
+            .map(|r| r.iter().map(|s| s.trim().to_string()).collect())
+            .collect()
+    };
+    // Header: the first line with 2+ fields, mostly not numbers, followed by a mostly-numeric line.
+    // Widths may differ: some instrument logs name more columns than each row holds.
+    let numeric_share = |r: &Vec<String>| r.iter().filter(|s| number(s).is_finite()).count() as f64 / r.len().max(1) as f64;
+    let find_header = |records: &Vec<Vec<String>>| {
+        (0..records.len().saturating_sub(1)).find(|&i| {
+            // Judge the header only over the columns the data row actually has.
+            let w = records[i].len().min(records[i + 1].len());
+            w >= 2 && numeric_share(&records[i][..w].to_vec()) <= 0.5 && numeric_share(&records[i + 1]) > 0.5
+        })
+    };
+    // Normal CSV first; instrument logs with stray quote bytes parse better without quoting.
+    let mut records = parse(true);
+    let mut header_at = find_header(&records);
+    if header_at.is_none() {
+        records = parse(false);
+        header_at = find_header(&records);
+    }
+    let header_at = header_at.ok_or("could not find a header row followed by numeric data")?;
+    let headers: Vec<String> = records[header_at]
+        .iter()
+        .enumerate()
+        .map(|(i, h)| if h.is_empty() { format!("column {i}") } else { h.clone() })
+        .collect();
+    let rows = records.into_iter().skip(header_at + 1).filter(|r| r.len() >= 2).collect();
+    Ok(Table { headers, rows })
+}
+
+pub fn load(setup: &Setup, p: &Progress) -> Result<Dataset, String> {
+    let mut table = match &setup.source {
+        Source::HuggingFace { dataset, config, split, filter } => load_hf(
+            dataset,
+            config,
+            split,
+            filter.as_deref(),
+            setup.skip_rows + setup.max_rows,
+            setup.sort_by.as_deref(),
+            p,
+        )?,
+        Source::File { location, zip_member } => load_file(location, zip_member.as_deref(), p)?,
+    };
+    for (from, to) in &setup.rename {
+        if let Some(h) = table.headers.iter_mut().find(|h| *h == from) {
+            *h = to.clone();
+        }
+    }
+    if let Some((col, v)) = &setup.row_filter {
+        let i = table.headers.iter().position(|h| h == col).ok_or(format!("no column named {col}"))?;
+        table.rows.retain(|r| r.get(i).is_some_and(|x| (number(x) - v).abs() < 1e-9));
+    }
+    let rows: Vec<_> = table.rows.into_iter().skip(setup.skip_rows).take(setup.max_rows).collect();
+    if rows.is_empty() {
+        return Err("the source returned no rows".into());
+    }
+    let columns = table
+        .headers
+        .iter()
+        .enumerate()
+        .map(|(i, name)| Column {
+            name: name.clone(),
+            values: rows.iter().map(|r| r.get(i).map_or(f64::NAN, |v| number(v))).collect(),
+        })
+        .collect();
+    Ok(Dataset { columns, rows: rows.len() })
+}
+
+// ---------------------------------------------------------------- replay
+
+pub struct Watch {
+    pub col: usize,
+    pub spec: WatchSpec,
+    /// Normal range, in display units.
+    pub lo: f64,
+    pub hi: f64,
+    streak: usize,
+    calm: usize,
+    open: bool,
+}
+
+impl Watch {
+    pub fn value(&self, data: &Dataset, row: usize) -> f64 {
+        self.spec.transform.apply(data.columns[self.col].values[row])
+    }
+    pub fn fmt(&self, v: f64) -> String {
+        let a = v.abs();
+        let d = if a >= 1000.0 { 0 } else if a >= 100.0 { 1 } else if a >= 1.0 { 2 } else { 4 };
+        if self.spec.unit.is_empty() { format!("{v:.d$}") } else { format!("{v:.d$} {}", self.spec.unit) }
+    }
+}
+
+#[derive(Clone)]
+pub enum AiState {
+    Waiting,
+    Writing,
+    Done { title: String, summary: String, explanation: String, failure_mode: String, actions: Vec<String> },
+    Failed(String),
+    /// Not sent automatically (budget for this run used up).
+    NotSent,
+}
+
+pub struct Alert {
+    pub row: usize,
+    pub x: f64,
+    pub level: Level,
+    /// What tripped, in plain words.
+    pub trigger: String,
+    /// Watch index, when a reading tripped it.
+    pub watch: Option<usize>,
+    /// Other readings that tripped during the same event.
+    pub also: Vec<String>,
+    pub ai: AiState,
+    pub notified: bool,
+}
+
+/// Alerts the AI writes automatically per run; more can be asked for one by one.
+pub const AUTO_AI_ALERTS: usize = 6;
+/// Readings must stay out of range this many rows in a row before an alert.
+pub const PERSIST_ROWS: usize = 3;
+/// Readings that trip within this many rows of each other form one alert.
+pub const EVENT_ROWS: usize = 20;
+
+pub struct Replay {
+    pub setup: Setup,
+    pub data: Dataset,
+    pub x: Vec<f64>,
+    pub watches: Vec<Watch>,
+    pub failure_col: Option<usize>,
+    failure_open: bool,
+    pub cursor: usize,
+    pub playing: bool,
+    /// Rows per second.
+    pub speed: f32,
+    acc: f32,
+    pub alerts: Vec<Alert>,
+    queue: VecDeque<usize>,
+    pending: Option<(usize, Receiver<Result<AiState, String>>)>,
+    pub ai_sent: usize,
+}
+
+impl Replay {
+    pub fn new(setup: Setup, data: Dataset) -> Self {
+        let x = match setup.x.column.as_deref().and_then(|c| data.col(c)) {
+            Some(i) => {
+                let v = &data.columns[i].values;
+                let first = v.iter().copied().find(|x| x.is_finite()).unwrap_or(0.0);
+                v.iter().map(|x| (x - first) * setup.x.scale).collect()
+            }
+            None => (0..data.rows).map(|i| i as f64 * setup.x.scale).collect(),
+        };
+        let failure_col = setup.failure.as_ref().and_then(|f| data.col(&f.column));
+        let mut r = Self {
+            setup,
+            data,
+            x,
+            watches: Vec::new(),
+            failure_col,
+            failure_open: false,
+            cursor: 0,
+            playing: false,
+            speed: 20.0,
+            acc: 0.0,
+            alerts: Vec::new(),
+            queue: VecDeque::new(),
+            pending: None,
+            ai_sent: 0,
+        };
+        for spec in r.setup.watch.clone() {
+            r.add_watch(spec);
+        }
+        r
+    }
+
+    pub fn baseline_rows(&self) -> usize {
+        self.setup.baseline_rows.clamp(5, self.data.rows.max(5) - 1).min(self.data.rows)
+    }
+
+    /// Watch a column, learning its normal range from the baseline rows.
+    pub fn add_watch(&mut self, spec: WatchSpec) {
+        let Some(col) = self.data.col(&spec.column) else { return };
+        let n = self.baseline_rows();
+        let vals: Vec<f64> = self.data.columns[col].values[..n]
+            .iter()
+            .map(|&v| spec.transform.apply(v))
+            .filter(|v| v.is_finite())
+            .collect();
+        let (lo, hi) = if vals.is_empty() {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            // Percentiles, not mean ± kσ: many machine signals are on/off cycles, not bell curves.
+            let mut v = vals;
+            v.sort_by(|a, b| a.total_cmp(b));
+            let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+            let (a, b) = (q(0.005), q(0.995));
+            let median = q(0.5);
+            // Widen by 25 % of the spread, and never narrower than ±2 % of the level.
+            let pad = (0.25 * (b - a)).max(median.abs() * 0.02).max(1e-9);
+            (a - pad, b + pad)
+        };
+        self.watches.push(Watch { col, spec, lo, hi, streak: 0, calm: 0, open: false });
+    }
+
+    pub fn remove_watch(&mut self, col: usize) {
+        self.watches.retain(|w| w.col != col);
+    }
+
+    pub fn reset(&mut self) {
+        self.cursor = 0;
+        self.acc = 0.0;
+        self.playing = false;
+        self.alerts.clear();
+        self.queue.clear();
+        self.pending = None;
+        self.ai_sent = 0;
+        self.failure_open = false;
+        for w in &mut self.watches {
+            w.streak = 0;
+            w.calm = 0;
+            w.open = false;
+        }
+    }
+
+    pub fn finished(&self) -> bool {
+        self.cursor >= self.data.rows
+    }
+
+    /// Advance playback by `dt` seconds and run the AI alert queue.
+    pub fn update(&mut self, dt: f32, ctx: &eframe::egui::Context) {
+        if self.playing {
+            self.acc += dt * self.speed;
+            let mut steps = 0;
+            while self.acc >= 1.0 && !self.finished() && steps < 5000 {
+                self.acc -= 1.0;
+                self.process(self.cursor);
+                self.cursor += 1;
+                steps += 1;
+            }
+            if self.finished() {
+                self.playing = false;
+            }
+        }
+        self.run_ai(ctx);
+    }
+
+    /// Play every remaining row at once.
+    pub fn run_to_end(&mut self) {
+        while !self.finished() {
+            self.process(self.cursor);
+            self.cursor += 1;
+        }
+        self.playing = false;
+    }
+
+    fn raise(&mut self, row: usize, level: Level, trigger: String, watch: Option<usize>) {
+        // Readings tripping within a few rows of an alert are the same event: fold them in.
+        if watch.is_some() {
+            if let Some(last) = self.alerts.last_mut().filter(|a| a.watch.is_some() && row - a.row <= EVENT_ROWS) {
+                last.also.push(trigger);
+                last.level = last.level.max(level);
+                return;
+            }
+        }
+        let id = self.alerts.len();
+        let ai = if self.ai_sent < AUTO_AI_ALERTS {
+            self.ai_sent += 1;
+            self.queue.push_back(id);
+            AiState::Waiting
+        } else {
+            AiState::NotSent
+        };
+        self.alerts.push(Alert { row, x: self.x[row], level, trigger, watch, also: Vec::new(), ai, notified: false });
+    }
+
+    fn process(&mut self, row: usize) {
+        let learning = row < self.baseline_rows();
+        for wi in 0..self.watches.len() {
+            let v = self.watches[wi].value(&self.data, row);
+            if !v.is_finite() || learning {
+                continue;
+            }
+            let w = &mut self.watches[wi];
+            let out = v < w.lo || v > w.hi;
+            if out {
+                w.streak += 1;
+                w.calm = 0;
+            } else {
+                w.calm += 1;
+                w.streak = 0;
+                if w.calm >= PERSIST_ROWS * 3 {
+                    w.open = false;
+                }
+            }
+            if out && w.streak == PERSIST_ROWS && !w.open {
+                w.open = true;
+                let span = w.hi - w.lo;
+                let far = if v > w.hi { (v - w.hi) / span } else { (w.lo - v) / span };
+                let level = if far > 0.5 { Level::Critical } else { Level::Warning };
+                let side = if v > w.hi { "above" } else { "below" };
+                let trigger = format!(
+                    "{} is {}, {side} its learned normal range {} to {} for {PERSIST_ROWS} readings in a row",
+                    w.spec.label,
+                    w.fmt(v),
+                    w.fmt(w.lo),
+                    w.fmt(w.hi)
+                );
+                self.raise(row, level, trigger, Some(wi));
+            }
+        }
+        if let (Some(fc), Some(rule)) = (self.failure_col, self.setup.failure.clone()) {
+            let v = self.data.columns[fc].values[row];
+            let hit = v.is_finite() && rule.op.test(v, rule.value);
+            if hit && !self.failure_open {
+                self.failure_open = true;
+                let details: Vec<String> = rule
+                    .detail_columns
+                    .iter()
+                    .filter_map(|c| self.data.col(c))
+                    .filter(|&i| self.data.columns[i].values[row] >= 1.0)
+                    .map(|i| self.data.columns[i].name.clone())
+                    .collect();
+                let extra = if details.is_empty() { String::new() } else { format!(" (types: {})", details.join(", ")) };
+                let trigger = format!("{}: {} {} {}{extra}", rule.label, rule.column, rule.op.symbol(), rule.value);
+                self.raise(row, Level::Critical, trigger, None);
+            } else if !hit {
+                self.failure_open = false;
+            }
+        }
+    }
+
+    /// Ask the AI to write an alert that was not sent automatically.
+    pub fn ask_ai(&mut self, id: usize) {
+        if let Some(a) = self.alerts.get_mut(id) {
+            if matches!(a.ai, AiState::NotSent | AiState::Failed(_)) {
+                a.ai = AiState::Waiting;
+                self.queue.push_back(id);
+            }
+        }
+    }
+
+    fn run_ai(&mut self, ctx: &eframe::egui::Context) {
+        if let Some((id, rx)) = &self.pending {
+            if let Ok(result) = rx.try_recv() {
+                let id = *id;
+                self.pending = None;
+                let state = result.unwrap_or_else(AiState::Failed);
+                self.finish_alert(id, state);
+            }
+        }
+        if self.pending.is_some() {
+            return;
+        }
+        let Some(id) = self.queue.pop_front() else { return };
+        let cfg = match LlmConfig::from_env() {
+            Ok(c) => c,
+            Err(e) => {
+                self.finish_alert(id, AiState::Failed(e));
+                return;
+            }
+        };
+        self.alerts[id].ai = AiState::Writing;
+        let messages = self.alert_prompt(id);
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = llm::chat(&cfg, &messages, true).and_then(|t| parse_alert(&t));
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+        self.pending = Some((id, rx));
+    }
+
+    fn finish_alert(&mut self, id: usize, state: AiState) {
+        let title = self.setup.title.clone();
+        let a = &mut self.alerts[id];
+        a.ai = state;
+        if a.notified {
+            return;
+        }
+        a.notified = true;
+        match &a.ai {
+            AiState::Done { title: t, summary, .. } => notify(&format!("QGuard: {t}"), &title, summary),
+            // Without the AI, still alert with the rule's own words.
+            _ => notify("QGuard alert", &title, &a.trigger),
+        }
+    }
+
+    fn alert_prompt(&self, id: usize) -> Vec<ChatMessage> {
+        use serde_json::json;
+        let a = &self.alerts[id];
+        let row = a.row;
+        let readings: Vec<_> = self
+            .watches
+            .iter()
+            .map(|w| {
+                let from = row.saturating_sub(30);
+                let recent: Vec<String> = (from..=row).step_by(3).map(|r| w.fmt(w.value(&self.data, r))).collect();
+                json!({
+                    "reading": w.spec.label,
+                    "now": w.fmt(w.value(&self.data, row)),
+                    "learned_normal_range": format!("{} to {}", w.fmt(w.lo), w.fmt(w.hi)),
+                    "last_30_rows_every_3rd": recent,
+                })
+            })
+            .collect();
+        let earlier: Vec<_> = self.alerts[..id].iter().map(|e| format!("row {}: {}", e.row, e.trigger)).collect();
+        let snapshot = json!({
+            "dataset": self.setup.title,
+            "component": self.setup.component,
+            "about": self.setup.about,
+            "source": self.setup.source.describe(),
+            "row": format!("{} of {}", row + 1, self.data.rows),
+            "position": format!("{:.2} {}", a.x, self.setup.x.label),
+            "trigger": a.trigger,
+            "also_tripped_in_same_event": a.also,
+            "readings": readings,
+            "earlier_alerts_this_run": earlier,
+        });
+        let system = format!(
+            r#"You write real-time alerts for QGuard, which monitors quantum-computer hardware and production equipment.
+A recorded real-world dataset is being replayed and a rule has just fired. Write the alert a technician sees.
+Use only the facts given. Do not invent readings, causes or events. Say plainly when the cause cannot be told from the data.
+Name the likely failure mode from this knowledge base when the evidence fits:
+{FAILURE_MODES}
+Reply with one JSON object:
+{{"title": "under 8 words", "summary": "one sentence for a phone notification", "explanation": "2–3 short sentences", "failure_mode": "name or 'Unclear from the data'", "actions": ["2–3 concrete next steps"]}}"#
+        );
+        vec![ChatMessage::system(system), ChatMessage::user(serde_json::to_string_pretty(&snapshot).unwrap())]
+    }
+}
+
+fn parse_alert(text: &str) -> Result<AiState, String> {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Raw {
+        title: String,
+        summary: String,
+        explanation: String,
+        failure_mode: String,
+        actions: Vec<String>,
+    }
+    let body = text.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```");
+    let r: Raw = serde_json::from_str(body).map_err(|e| format!("the AI reply was not valid JSON ({e})"))?;
+    if r.title.is_empty() {
+        return Err("the AI reply had no title".into());
+    }
+    Ok(AiState::Done {
+        title: r.title,
+        summary: r.summary,
+        explanation: r.explanation,
+        failure_mode: r.failure_mode,
+        actions: r.actions,
+    })
+}
+
+/// Native macOS notification.
+pub fn notify(title: &str, subtitle: &str, body: &str) {
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let body: String = body.chars().take(220).collect();
+    let script = format!(
+        "display notification \"{}\" with title \"{}\" subtitle \"{}\" sound name \"Basso\"",
+        esc(&body),
+        esc(title),
+        esc(subtitle)
+    );
+    let _ = std::process::Command::new("osascript").arg("-e").arg(script).spawn();
+}
+
+// ---------------------------------------------------------------- background loading
+
+pub struct Loading {
+    pub progress: Progress,
+    rx: Receiver<Result<Dataset, String>>,
+    setup: Setup,
+}
+
+impl Loading {
+    pub fn start(setup: Setup, ctx: &eframe::egui::Context) -> Self {
+        let progress: Progress = Arc::new(Mutex::new("Starting…".into()));
+        let (tx, rx) = mpsc::channel();
+        let (p, s, ctx) = (progress.clone(), setup.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = load(&s, &p);
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+        Self { progress, rx, setup }
+    }
+
+    /// Ok(Some(replay)) when done, Err when it failed, Ok(None) while running.
+    pub fn poll(&self) -> Result<Option<Replay>, String> {
+        match self.rx.try_recv() {
+            Ok(Ok(data)) => Ok(Some(Replay::new(self.setup.clone(), data))),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lenient_numbers() {
+        assert_eq!(number(" 42 "), 42.0);
+        assert_eq!(number("300K"), 300.0);
+        assert_eq!(number("1.61460675e+009"), 1.61460675e9);
+        assert_eq!(number("true"), 1.0);
+        assert!(number("ibm_fez").is_nan());
+        assert_eq!(Transform::AutoMicros.apply(4.85e-5), 48.5);
+        assert_eq!(Transform::AutoMicros.apply(53.5), 53.5);
+    }
+
+    /// Real AI alert on the MetroPT air leak: `cargo test live_alert -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_alert() {
+        let _ = dotenvy::dotenv();
+        let cfg = LlmConfig::from_env().expect("Rapid Router settings in .env");
+        let setup = presets().into_iter().find(|p| p.title.contains("MetroPT")).unwrap();
+        let p: Progress = Arc::new(Mutex::new(String::new()));
+        let data = load(&setup, &p).unwrap();
+        let mut r = Replay::new(setup, data);
+        r.run_to_end();
+        let id = r.alerts.iter().position(|a| a.watch.is_some()).unwrap_or(0);
+        let t = std::time::Instant::now();
+        let reply = llm::chat(&cfg, &r.alert_prompt(id), true).expect("chat");
+        println!("trigger: {}\nreply in {:.1}s", r.alerts[id].trigger, t.elapsed().as_secs_f32());
+        match parse_alert(&reply).expect("parse") {
+            AiState::Done { title, summary, explanation, failure_mode, actions } => {
+                println!("TITLE: {title}\nSUMMARY: {summary}\nWHY: {explanation}\nMODE: {failure_mode}\nSTEPS: {actions:?}");
+                notify(&format!("QGuard: {title}"), "MetroPT-3 test", &summary);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Downloads every preset for real: `cargo test presets_load -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn presets_load_and_replay() {
+        for setup in presets() {
+            let p: Progress = Arc::new(Mutex::new(String::new()));
+            let t = std::time::Instant::now();
+            match load(&setup, &p) {
+                Ok(data) => {
+                    let mut r = Replay::new(setup.clone(), data);
+                    let missing: Vec<_> = setup.watch.iter().filter(|w| r.data.col(&w.column).is_none()).map(|w| w.column.clone()).collect();
+                    r.run_to_end();
+                    println!(
+                        "OK  {:55} rows {:5} watches {} missing {:?} alerts {} ({:.1}s)",
+                        setup.title, r.data.rows, r.watches.len(), missing, r.alerts.len(), t.elapsed().as_secs_f32()
+                    );
+                    for w in &r.watches {
+                        println!("      {:32} range {} to {}", w.spec.label, w.fmt(w.lo), w.fmt(w.hi));
+                    }
+                    for a in r.alerts.iter().take(6) {
+                        println!("      row {:5} x {:8.2} {:?} {} (+{} more)", a.row, a.x, a.level, a.trigger, a.also.len());
+                    }
+                }
+                Err(e) => println!("ERR {:55} {e}", setup.title),
+            }
+        }
+    }
+}
+
