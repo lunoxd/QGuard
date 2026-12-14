@@ -17,6 +17,7 @@ use theme::{Level, MUTED, TEXT};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Overview,
+    Components,
     Production,
     Machines,
     Testing,
@@ -32,6 +33,7 @@ struct QGuard {
     testing: pages::testing::State,
     analyst: ai::Analyst,
     simulation: pages::simulation::State,
+    components: pages::components::State,
     last_frame: Instant,
     /// Rapid Router model id, when Rapid Router is set up.
     model: Option<String>,
@@ -48,6 +50,7 @@ impl QGuard {
             testing: Default::default(),
             analyst: Default::default(),
             simulation: Default::default(),
+            components: Default::default(),
             last_frame: Instant::now(),
             model: llm::LlmConfig::from_env().ok().map(|c| c.model),
         }
@@ -154,6 +157,21 @@ impl eframe::App for QGuard {
                 ui.add_space(24.0);
 
                 self.nav_item(ui, Page::Overview, "Overview", overview_issue);
+                let stack_issue = {
+                    let bad = self
+                        .sim
+                        .machines
+                        .iter()
+                        .filter(|m| m.component != sim::Component::Fab)
+                        .filter(|m| matches!(m.state(), MachineState::Fault | MachineState::Warning))
+                        .count();
+                    Some(if bad == 0 {
+                        (Level::Good, "Both benches in range".to_string())
+                    } else {
+                        (Level::Warning, format!("{bad} parts need attention"))
+                    })
+                };
+                self.nav_item(ui, Page::Components, "Components", stack_issue);
                 self.nav_item(ui, Page::Production, "Production", materials_issue);
                 self.nav_item(ui, Page::Machines, "Machines", machine_issue);
                 self.nav_item(ui, Page::Testing, "QPU testing", test_issue);
@@ -191,6 +209,7 @@ impl eframe::App for QGuard {
                                 pages::overview::Action::None => {}
                             }
                         }
+                        Page::Components => pages::components::show(ui, &self.sim, &mut self.components),
                         Page::Production => pages::production::show(ui, &self.sim, &mut self.production),
                         Page::Machines => pages::machines::show(ui, &self.sim, &mut self.machines),
                         Page::Testing => pages::testing::show(ui, &self.sim, &mut self.testing),

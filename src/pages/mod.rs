@@ -1,3 +1,4 @@
+pub mod components;
 pub mod machines;
 pub mod overview;
 pub mod production;

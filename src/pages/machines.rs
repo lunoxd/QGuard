@@ -139,7 +139,7 @@ pub fn sparkline(p: &egui::Painter, rect: egui::Rect, metric: &Metric) {
     p.add(egui::Shape::line(pts, Stroke::new(1.5, color)));
 }
 
-fn detail(ui: &mut Ui, m: &Machine, now: f64) {
+pub fn detail(ui: &mut Ui, m: &Machine, now: f64) {
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
