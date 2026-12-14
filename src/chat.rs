@@ -220,6 +220,8 @@ pub fn snapshot(sim: &Sim, analysis: Option<&Analysis>, replay: Option<&Replay>)
             "about": r.setup.about,
             "position": format!("row {} of {}", r.cursor, r.data.rows),
             "playing": r.playing,
+            "ai_forecasts_made_before_alerts": r.forecast.items.iter().filter_map(|f| f.done().map(|p|
+                format!("{:.1} {}: {:?} · {} · {}", f.x, r.setup.x.label, p.risk, p.pattern, p.prediction))).collect::<Vec<_>>(),
             "alerts": r.alerts.iter().map(|a| match &a.ai {
                 AiState::Done { title, summary, .. } => format!("row {}: {title}. {summary}", a.row + 1),
                 _ => format!("row {}: {}", a.row + 1, a.trigger),

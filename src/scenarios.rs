@@ -45,11 +45,11 @@ impl Scenario {
     /// reading's change is sized so its limit sits near 55 % of the full fault.
     fn signals(self) -> [Signal; 2] {
         match self {
-            Wire => [("WB-01 tool vibration", "µm", 0.8, 0.6, 0.02), ("WB-01 bond pull strength", "mN", 45., -27., 0.3)],
-            Analyzer => [("VNA-01 cable loss", "dB", 1.2, 2.4, 0.015), ("VNA-01 resonance shift", "MHz", 0.5, 2.7, 0.02)],
+            Wire => [("WB-01 tool vibration", "µm", 0.8, 0.45, 0.02), ("WB-01 bond pull strength", "mN", 45., -27., 0.3)],
+            Analyzer => [("VNA-01 cable loss", "dB", 1.2, 0.6, 0.015), ("VNA-01 resonance shift", "MHz", 0.5, 2.7, 0.02)],
             Cooling | Healthy => [("CMP-02 cooling water", "°C", 20., 7., 0.08), ("DR-02 mixing chamber", "mK", 10., 9., 0.06)],
             Saw => [("DCR-01 coolant flow", "L/min", 1.6, -0.5, 0.015), ("DCR-01 spindle temperature", "°C", 29., 5.5, 0.12)],
-            Bonding => [("FCB-01 alignment error", "µm", 0.6, 1.2, 0.02), ("FCB-01 bond force", "N", 100., -9., 0.3)],
+            Bonding => [("FCB-01 alignment error", "µm", 0.6, 0.45, 0.02), ("FCB-01 bond force", "N", 100., -9., 0.3)],
             Readout => [("AMP-01 TWPA gain", "dB", 21., -5., 0.08), ("QPU-B1 readout error", "%", 1.4, 2.9, 0.07)],
         }
     }
@@ -213,8 +213,10 @@ pub fn summary(r: &Replay) -> String {
     } else {
         "Early warning · limit not reached yet"
     };
-    match (first, breach) {
-        (Some(a), Some(b)) if a.row < b.row => format!("{state} · Warned {:.0} s before the limit", b.x - a.x),
+    let ai = r.forecast.first_flag();
+    match (ai, first, breach) {
+        (Some(f), _, Some(b)) if f.row < b.row => format!("{state} · AI predicted it {:.0} s before the limit", b.x - f.x),
+        (_, Some(a), Some(b)) if a.row < b.row => format!("{state} · Warned {:.0} s before the limit", b.x - a.x),
         _ => state.into(),
     }
 }

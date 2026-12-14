@@ -736,6 +736,8 @@ pub struct Replay {
     pub ai_sent: usize,
     notice_shown: bool,
     notice_until: Option<f64>,
+    /// Live AI forecasts made before any alert.
+    pub forecast: crate::forecast::Forecaster,
 }
 
 impl Replay {
@@ -766,6 +768,7 @@ impl Replay {
             ai_sent: 0,
             notice_shown: false,
             notice_until: None,
+            forecast: Default::default(),
         };
         for spec in r.setup.watch.clone() {
             r.add_watch(spec);
@@ -816,6 +819,7 @@ impl Replay {
         self.ai_sent = 0;
         self.notice_shown=false;
         self.notice_until=None;
+        self.forecast.clear();
         self.failure_open = false;
         for w in &mut self.watches {
             w.streak = 0;
@@ -830,10 +834,17 @@ impl Replay {
 
     /// Advance playback by `dt` seconds and run the AI alert queue.
     pub fn update(&mut self, dt: f32, ctx: &eframe::egui::Context) {
-        if self.playing {
+        self.poll_forecast();
+        if self.playing && !self.forecast_holding() {
             self.acc += dt * self.speed;
             let mut steps = 0;
             while self.acc >= 1.0 && !self.finished() && steps < 5000 {
+                if self.forecast_due() {
+                    // Hold here until the AI has looked at the rows played so far.
+                    self.start_forecast(ctx);
+                    self.acc = 0.0;
+                    break;
+                }
                 self.acc -= 1.0;
                 self.process(self.cursor);
                 self.cursor += 1;
@@ -984,7 +995,7 @@ impl Replay {
 
     // Popup timing is wall-clock time, independent of playback speed.
     pub fn notice_visible(&mut self, now:f64)->bool {
-        if !self.notice_shown && !self.alerts.is_empty(){
+        if !self.notice_shown && (!self.alerts.is_empty() || self.forecast.first_flag().is_some()){
             self.notice_shown=true;
             self.notice_until=Some(now+9.);
         }

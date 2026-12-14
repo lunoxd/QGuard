@@ -1,6 +1,7 @@
 mod ai;
 mod chat;
 mod findings;
+mod forecast;
 mod knowledge;
 mod llm;
 mod pages;

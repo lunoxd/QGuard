@@ -38,6 +38,20 @@ mod tests {
         let case = scenarios::Scenario::Cooling;
         let mut playback = replay::Replay::new(case.setup(), case.data());
         playback.run_to_end();
+        use crate::forecast::{Forecast, ForecastState, Prediction, Risk};
+        for (row, risk) in [(29, Risk::Normal), (59, Risk::Likely)] {
+            playback.forecast.items.push(Forecast {
+                row,
+                x: row as f64,
+                state: ForecastState::Done(Prediction {
+                    risk,
+                    pattern: "CMP-02 cooling water is warming with a +4.2 noise SD trend; DR-02 has not yet followed.".into(),
+                    prediction: "CMP-02 is forecast to leave its normal range in about 149 s; the mixing chamber may follow toward 15 mK.".into(),
+                    eta: Some(149.),
+                    model: "openai/gpt-6-luna".into(),
+                }),
+            });
+        }
         state.replay = Some(playback);
         let mut overflow = vec![];
         for expanded in [true, false] {

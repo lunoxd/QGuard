@@ -1,5 +1,7 @@
 use eframe::egui::{self, Align, Layout, RichText, Ui};
-use egui_plot::{Axis, HLine, Line, MarkerShape, Plot, PlotPoints, Points, Span, VLine};
+use egui_plot::{Axis, HLine, Line, LineStyle, MarkerShape, Plot, PlotPoints, Points, Span, VLine};
+
+use crate::forecast::Risk;
 
 use crate::replay::{self, AiState, Loading, Op, Replay, Setup, Source, WatchSpec};
 use crate::theme::{self, ACCENT, INK, Level, SECONDARY, bold, medium, secondary};
@@ -216,6 +218,8 @@ pub fn show(ui: &mut Ui, state: &mut State) -> bool {
         // Charts need the replay mutably and alerts too, so draw them one after another
         // in two columns when there is room.
         if ui.available_width() < 860.0 {
+            forecast_card(ui, r);
+            ui.add_space(12.0);
             alerts(ui, r);
             ui.collapsing("Sensor charts", |ui| charts(ui, r));
         } else {
@@ -225,6 +229,8 @@ pub fn show(ui: &mut Ui, state: &mut State) -> bool {
                 ui.allocate_ui_with_layout(egui::vec2(left, 0.0), Layout::top_down(Align::Min), |ui| charts(ui, r));
                 ui.add_space(gap);
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0), Layout::top_down(Align::Min), |ui| {
+                    forecast_card(ui, r);
+                    ui.add_space(12.0);
                     alerts(ui, r)
                 });
             });
@@ -426,6 +432,8 @@ fn controls(ui: &mut Ui, r: &mut Replay) {
         format!("Row {} of {} · {:.1} {}", r.cursor, r.data.rows, r.x.get(at).copied().unwrap_or(0.0), r.setup.x.label);
     if r.cursor < r.baseline_rows() {
         line.push_str(" · learning what normal looks like");
+    } else if r.forecast_holding() {
+        line.push_str(" · paused while the AI reads the trend");
     }
     ui.label(secondary(line));
 }
@@ -436,6 +444,9 @@ fn charts(ui: &mut Ui, r: &mut Replay) {
     let (x0, x1) = (r.x.first().copied().unwrap_or(0.0), r.x.last().copied().unwrap_or(1.0));
     let base_x = r.x.get(r.baseline_rows().min(r.data.rows.saturating_sub(1))).copied();
     let warned_x = r.alerts.iter().find(|a| a.watch.is_some()).map(|a| a.x);
+    let flagged_x = r.forecast.first_flag().map(|f| f.x);
+    // Where the newest worried forecast expects the limit (or range exit).
+    let expected_x = r.forecast.latest().and_then(|f| f.done().filter(|p| p.risk > Risk::Normal)?.eta.map(|e| f.x + e));
     let limit = r.setup.failure.as_ref().filter(|_| matches!(r.setup.source, Source::Demo(_))).map(|f| (f.column.clone(), f.value));
     let mut remove = None;
 
@@ -522,8 +533,14 @@ fn charts(ui: &mut Ui, r: &mut Replay) {
                 if let Some(bx) = base_x {
                     plot.add(VLine::new("Learning ends", bx).color(SECONDARY).width(1.0));
                 }
+                if let Some(fx) = flagged_x {
+                    plot.add(VLine::new("AI flagged", fx).color(theme::AI).width(2.0));
+                }
+                if let Some(ex) = expected_x.filter(|e| *e <= x1 * 1.05) {
+                    plot.add(VLine::new("AI expects it here", ex).color(theme::AI).width(1.2).style(LineStyle::dashed_loose()));
+                }
                 if let Some(wx) = warned_x {
-                    plot.add(VLine::new("Early warning", wx).color(theme::WARNING).width(1.5));
+                    plot.add(VLine::new("Rule alert", wx).color(theme::WARNING).width(1.5));
                 }
                 if let Some(y) = limit_y {
                     plot.add(HLine::new("Process limit", y).color(theme::CRITICAL).width(1.2));
@@ -570,7 +587,8 @@ pub fn notice(ctx: &egui::Context, state: &mut State) -> bool {
     }
     let mut open = false;
     let mut dismiss = false;
-    egui::Window::new("Scenario alert")
+    let flag = run.forecast.first_flag().filter(|_| run.alerts.is_empty()).and_then(|f| f.done()).cloned();
+    egui::Window::new(if flag.is_some() { "AI prediction" } else { "Scenario alert" })
         .anchor(egui::Align2::RIGHT_TOP, [-18., 18.])
         .order(egui::Order::Foreground)
         .collapsible(false)
@@ -581,9 +599,16 @@ pub fn notice(ctx: &egui::Context, state: &mut State) -> bool {
             ui.set_width(334.);
             theme::word(ui, Level::Warning, &run.setup.component);
             ui.label(RichText::new(&run.setup.title).family(medium()));
-            ui.label(run.alerts[0].trigger.split(',').next().unwrap_or_default());
+            match &flag {
+                Some(p) => {
+                    ui.label(RichText::new(&p.prediction).color(theme::AI));
+                }
+                None => {
+                    ui.label(run.alerts[0].trigger.split(',').next().unwrap_or_default());
+                }
+            }
             ui.horizontal(|ui| {
-                open = ui.button("View analysis").clicked();
+                open = ui.button(if flag.is_some() { "View prediction" } else { "View analysis" }).clicked();
                 dismiss = ui.button("Dismiss").clicked();
             });
         });
@@ -597,6 +622,10 @@ pub fn incident_panel(ui: &mut Ui, state: &mut State) {
     theme::title(ui, "Alerts");
     ui.label(secondary(format!("AI model · {}", crate::llm::model_name(&crate::llm::model()))));
     if let Some(r) = state.replay.as_mut() {
+        if !r.forecast.items.is_empty() {
+            forecast_card(ui, r);
+            ui.add_space(12.);
+        }
         if !r.alerts.is_empty() {
             alerts(ui, r);
             ui.add_space(8.);
@@ -605,6 +634,90 @@ pub fn incident_panel(ui: &mut Ui, state: &mut State) {
             theme::word(ui, Level::Good, "Scenario · No alerts");
         }
     }
+}
+
+/// A position on the run's x axis, with sensible decimals for seconds or hours.
+fn at(r: &Replay, x: f64) -> String {
+    let span = r.x.last().copied().unwrap_or(1.).abs();
+    let d = if span >= 100. { 0 } else if span >= 10. { 1 } else { 2 };
+    format!("{x:.d$} {}", r.setup.x.label)
+}
+
+/// The AI's live forecast: made before any rule alert, from the readings seen so far.
+fn forecast_card(ui: &mut Ui, r: &mut Replay) {
+    use crate::forecast::ForecastState;
+    let model = crate::llm::model_name(&crate::llm::model()).to_string();
+    egui::Frame::new().fill(theme::SURFACE).corner_radius(8).inner_margin(14).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("AI prediction").family(bold()).size(17.).color(theme::AI));
+            ui.checkbox(&mut r.forecast.on, "Live")
+                .on_hover_text("The AI forecasts every few rows from the readings so far. Playback waits while it thinks.");
+        });
+        if !r.forecast.on {
+            ui.label(secondary("Live forecasts are off. Rule alerts still run."));
+            return;
+        }
+        if r.cursor < r.baseline_rows() && r.forecast.items.is_empty() {
+            let start = r.x[r.baseline_rows().saturating_sub(1)];
+            ui.label(secondary(format!("Learning normal readings. Forecasts start at {}.", at(r, start))));
+            return;
+        }
+        let now = r.x[r.cursor.saturating_sub(1).min(r.x.len() - 1)];
+        if let Some(f) = r.forecast.latest() {
+            let p = f.done().expect("latest is done");
+            let (level, word) = match p.risk {
+                Risk::Normal => (Level::Good, "No unusual pattern"),
+                Risk::Watch => (Level::Warning, "Unusual pattern forming"),
+                Risk::Likely => (Level::Critical, "Limit likely"),
+            };
+            theme::word(ui, level, word);
+            ui.add(egui::Label::new(RichText::new(&p.prediction).size(16.).color(INK)).wrap());
+            if let Some(eta) = p.eta {
+                let left = f.x + eta - now;
+                if left > 0. {
+                    ui.label(RichText::new(format!("≈ {} to go", at(r, left))).family(bold()).size(20.).color(theme::AI));
+                }
+            }
+            if !p.pattern.is_empty() {
+                ui.add(egui::Label::new(secondary(format!("Pattern · {}", p.pattern))).wrap());
+            }
+            ui.label(secondary(format!("Forecast at {} · {}", at(r, f.x), crate::llm::model_name(&p.model))));
+        }
+        if r.forecast.busy() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(secondary(format!("{model} is reading the trend…")));
+            });
+        } else if let Some(ForecastState::Failed(e)) = r.forecast.items.last().map(|f| &f.state) {
+            ui.label(secondary("AI unavailable. Rule alerts still run."));
+            ui.collapsing("Connection details", |ui| {
+                ui.label(e);
+            });
+        }
+        // How early the AI was, compared with the rules and the limit.
+        if let Some(flag) = r.forecast.first_flag() {
+            let mut line = format!("AI flagged it at {}", at(r, flag.x));
+            if let Some(a) = r.alerts.iter().find(|a| a.watch.is_some()).filter(|a| a.row > flag.row) {
+                line.push_str(&format!(" · {} before the first rule alert", at(r, a.x - flag.x)));
+            }
+            if let Some(b) = r.alerts.iter().find(|a| a.watch.is_none()).filter(|b| b.row > flag.row) {
+                line.push_str(&format!(" · {} before the limit", at(r, b.x - flag.x)));
+            }
+            ui.add_space(4.);
+            ui.add(egui::Label::new(RichText::new(line).family(medium()).color(theme::AI)).wrap());
+        }
+        let done: Vec<_> = r.forecast.items.iter().filter_map(|f| f.done().map(|p| (f.x, p))).collect();
+        if done.len() > 1 {
+            egui::CollapsingHeader::new(format!("Forecast history ({})", done.len())).id_salt("forecasts").show(ui, |ui| {
+                for (x, p) in done.iter().rev() {
+                    ui.separator();
+                    ui.label(secondary(format!("{} · {:?}", at(r, *x), p.risk)));
+                    ui.add(egui::Label::new(&p.prediction).wrap());
+                }
+            });
+        }
+    });
 }
 
 fn alerts(ui: &mut Ui, r: &mut Replay) {

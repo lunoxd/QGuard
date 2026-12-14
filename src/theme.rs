@@ -20,6 +20,8 @@ pub const GOOD: Color32 = Color32::from_rgb(0x0B, 0x7A, 0x2E);
 pub const WARNING: Color32 = Color32::from_rgb(0xA8, 0x5F, 0x00);
 pub const SERIOUS: Color32 = Color32::from_rgb(0xC2, 0x41, 0x0C);
 pub const CRITICAL: Color32 = Color32::from_rgb(0xC6, 0x28, 0x28);
+/// AI predictions, so they never read as a rule-based alert.
+pub const AI: Color32 = Color32::from_rgb(0x6D, 0x28, 0xD9);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Level {
