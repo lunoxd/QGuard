@@ -1,4 +1,5 @@
-# QuantumGuard
+# QGuard
+
 
 QuantumGuard helps teams that assemble and test quantum processing units (QPUs) monitor machine health, check whether they have enough components for the day’s assembly plan, and review test results for each QPU.
 
