@@ -14,7 +14,9 @@ Start with `cargo run`. The simulated plant opens with 20 healthy machines and m
 3. Review the first warning, AI analysis and suggested checks. **Event history** keeps later readings together. Use **Analyze this event** for a separate explanation.
 4. Return to **Scenarios** to see the test result. **End scenario** clears that run. Try **Stable test bench** to demonstrate a run without alerts.
 
-Pick the AI model in the sidebar or on the **Scenarios** page (14 Rapid Router models; GPT-6 Luna `openai/gpt-6-luna` is the default). Each scenario analysis shows which model wrote it. Local rules detect unusual readings. Rapid Router explains the first alert when configured. If the service is unavailable, readings and test results still work.
+Pick the AI model in the sidebar or on the **Scenarios** page (14 Rapid Router models; GPT-6 Luna `openai/gpt-6-luna` is the default). Each scenario analysis shows which model wrote it.
+
+**AI predictions.** During a scenario the AI forecasts every few rows from the readings seen so far, before any rule alert fires. It reports unusual patterns ("Unusual pattern forming", "Limit likely") with a countdown to the limit; playback waits while it thinks. The chart's purple line marks when the AI flagged the fault, the dashed line where it expects the limit, the orange line the rule alert. Turn it off with the **Live** checkbox. Local rules detect unusual readings. Rapid Router explains the first alert when configured. If the service is unavailable, readings and test results still work.
 
 ## Five layers of the QPU line
 

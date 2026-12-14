@@ -750,7 +750,7 @@ fn alerts(ui: &mut Ui, r: &mut Replay) {
         });
         match ai_prediction.filter(|_| !r.recovered()) {
             Some(p) => {
-                theme::word(ui, Level::Warning, "AI prediction");
+                theme::word(ui, Level::Warning, "Alert analysis · outlook");
                 ui.label(p);
             }
             None => {

@@ -179,6 +179,20 @@ impl Replay {
                     let rows = (l.value - s.now) / s.slope;
                     (rows.is_finite() && rows > 0.).then(|| format!("{:.0} {unit}", rows * x_per_row))
                 });
+                // The same, allowing for a trend that is speeding up (last 15 rows vs the 15 before).
+                let to_limit_accel = limit.filter(|l| real_trend && l.column == w.spec.column && upto >= 30).and_then(|l| {
+                    let s2 = slope_between(self, w, upto - 14, upto);
+                    let s1 = slope_between(self, w, upto - 29, upto - 15);
+                    let a = (s2 - s1) / 15.;
+                    let gap = l.value - s.now;
+                    if a * s2 <= 0. || gap * s2 <= 0. {
+                        return None;
+                    }
+                    // now + s2·t + a·t²/2 = limit, smallest positive t.
+                    let disc = s2 * s2 + 2. * a * gap;
+                    let t = (-s2 + disc.sqrt() * s2.signum()) / a;
+                    (disc >= 0. && t.is_finite() && t > 0.).then(|| format!("{:.0} {unit}", t * x_per_row))
+                });
                 let recent: Vec<String> =
                     (upto.saturating_sub(48)..=upto).rev().step_by(4).map(|r| w.fmt(w.value(&self.data, r))).collect();
                 json!({
@@ -193,6 +207,7 @@ impl Replay {
                     "trend_in_noise_sd": format!("{:+.1}", s.slope * (n - 1) as f64 / s.base_sd),
                     "time_to_leave_normal_range_at_this_trend": to_edge,
                     "time_to_process_limit_at_this_trend": to_limit,
+                    "time_to_process_limit_if_it_keeps_speeding_up": to_limit_accel,
                     "last_48_rows_every_4th_newest_last": recent.into_iter().rev().collect::<Vec<_>>(),
                 })
             })
@@ -223,7 +238,7 @@ Your job is to spot an unusual pattern EARLY, before any reading leaves its norm
 Signs of a developing fault: a steady trend larger than the noise ("trend_in_noise_sd" beyond about ±3 and in the same direction as the recent samples), a mean shift ("shift_from_baseline_in_noise_sd" beyond about ±3), a trend that is speeding up, or one reading moving while a related reading starts to follow. Use "about" for how the readings are related.
 Random noise inside the range is normal: then say so and do not cry wolf. A trend under 3 noise SD on its own is noise, never "likely"; time estimates are null when the trend is noise.
 "eta" is the time until the process limit when one is set and you can estimate it, otherwise until the drifting reading leaves its normal range. Say which in "prediction".
-Use only the numbers given. Never invent readings. Times are in {unit}. If "time_to_process_limit_at_this_trend" or "time_to_leave_normal_range_at_this_trend" is given, use it as a fact; say if the pattern is speeding up, which makes it sooner. When a leading reading drifts and the limit reading has not moved yet, you may forecast that it will follow, and say it is a forecast.
+Use only the numbers given. Never invent readings. Times are in {unit}. If "time_to_process_limit_at_this_trend" or "time_to_leave_normal_range_at_this_trend" is given, use it as a fact; say if the pattern is speeding up, which makes it sooner. When "time_to_process_limit_if_it_keeps_speeding_up" is given and recent samples show the rise speeding up, prefer it for "eta". When a leading reading drifts and the limit reading has not moved yet, you may forecast that it will follow, and say it is a forecast.
 risk: "normal" (no unusual pattern), "watch" (unusual pattern forming, still in range), "likely" (on course to reach the limit or leave the range).
 Reply with one JSON object:
 {{"risk": "normal" | "watch" | "likely", "pattern": "one short sentence on what you see in the readings", "prediction": "one short sentence: what happens next and roughly when", "eta": number of {unit} from now until the limit or range exit, or null}}"#
@@ -263,6 +278,16 @@ fn stats(r: &Replay, w: &Watch, upto: usize) -> Stats {
         recent_mean: mean(&recent),
         slope: if sxx > 0. { sxy / sxx } else { 0. },
     }
+}
+
+/// Least-squares slope per row between two rows, inclusive.
+fn slope_between(r: &Replay, w: &Watch, a: usize, b: usize) -> f64 {
+    let pts: Vec<(f64, f64)> = (a..=b).map(|i| (i as f64, w.value(&r.data, i))).filter(|p| p.1.is_finite()).collect();
+    let n = pts.len().max(1) as f64;
+    let (mx, my) = (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
+    let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+    let sxy: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+    if sxx > 0. { sxy / sxx } else { 0. }
 }
 
 #[derive(Deserialize, Default)]
@@ -354,6 +379,21 @@ mod tests {
         }
         assert_eq!(due.first(), Some(&(r.baseline_rows() - 1)));
         assert!(due.windows(2).all(|w| w[1] - w[0] == r.forecast_step()));
+    }
+
+    /// Allowing for acceleration lands much nearer the real breach than a straight line.
+    #[test]
+    fn speeding_up_estimate_is_closer() {
+        let case = Scenario::Cooling;
+        let mut r = Replay::new(case.setup(), case.data());
+        r.run_to_end();
+        let breach = r.alerts.iter().find(|a| a.watch.is_none()).unwrap().row as f64;
+        let body: serde_json::Value = serde_json::from_str(&r.forecast_prompt(129).remove(1).content).unwrap();
+        let secs = |k: &str| body["readings"][1][k].as_str().map(|s| s.trim_end_matches(" s").parse::<f64>().unwrap());
+        let (line, curve) = (secs("time_to_process_limit_at_this_trend").unwrap(), secs("time_to_process_limit_if_it_keeps_speeding_up").unwrap());
+        let actual = breach - 129.;
+        println!("actual {actual} · straight line {line} · speeding up {curve}");
+        assert!((curve - actual).abs() < (line - actual).abs());
     }
 
     #[test]
