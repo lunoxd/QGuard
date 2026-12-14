@@ -4,6 +4,17 @@ QuantumGuard helps teams that assemble and test quantum processing units (QPUs) 
 
 **The current macOS app simulates the assembly line and two cryogenic test benches.** You can also replay recorded datasets. The app does not connect directly to factory machines or run tests on physical QPUs.
 
+## Show the demo
+
+Start with `cargo run`. The simulated plant opens with 20 healthy machines and monitors, enough stock and a full shift. No AI request is sent on startup. A scenario runs separately from this healthy plant.
+
+1. Open **Scenarios** and choose **Weak wire bonds**. Expand **Test case** to show the expected result.
+2. Select **Run scenario**. Click **View analysis** on the first warning or open **Alerts**. There is one silent popup per run. It closes after nine seconds.
+3. Review the first warning, AI analysis and suggested checks. **Event history** keeps later readings together. Use **Analyze this event** for a separate explanation.
+4. Return to **Scenarios** to see the test result. **End scenario** clears that run. Try **Stable test bench** to demonstrate a run without alerts.
+
+Pick the AI model in the sidebar or on the **Scenarios** page (14 Rapid Router models; GPT-6 Luna `openai/gpt-6-luna` is the default). Each scenario analysis shows which model wrote it. Local rules detect unusual readings. Rapid Router explains the first alert when configured. If the service is unavailable, readings and test results still work.
+
 ## Five layers of the QPU line
 
 **Layers** opens on **Layer 3 · Assembly**. Select any numbered layer to see its machines, monitors, raw materials and components. Select a machine in the diagram, then expand **10-minute trend** to see its shaded operating range. The five layers group related operations in this simulated superconducting QPU facility. Actual routing and limits depend on the facility.
@@ -12,13 +23,13 @@ QuantumGuard helps teams that assemble and test quantum processing units (QPUs) 
 | --- | --- | --- |
 | 1 · Wafer prep | CLN-01 cleanroom monitor, EBL-01 e-beam lithography system | Room humidity 40–50%, beam current 0.95–1.05 nA |
 | 2 · Coating & etch | SPT-01 niobium sputter system, EVP-01 junction evaporator, ICP-01 etcher | Sputter deposition 18–22 nm/min, evaporator oxidation pressure 4.8–5.2 mbar, etcher chuck 15–25 °C |
-| 3 · Assembly | DCR-01 wafer dicing saw, FCB-01 flip-chip bonder | Saw vibration 0–2.50 mm/s, bond force 95–105 N, alignment error 0–1.5 µm |
+| 3 · Assembly | DCR-01 wafer dicing saw, FCB-01 flip-chip bonder, WB-01 wire bonder | Saw vibration 0–2.50 mm/s, bond force 95–105 N, alignment error 0–1.5 µm |
 | 4 · Cooling | DR-01 and DR-02 dilution refrigerators, CMP-01 and CMP-02 pulse-tube compressors | Mixing chamber 5–15 mK, compressor cooling water outlet 10–25 °C |
-| 5 · QPU tests | CTL-01 and CTL-02 control electronics, AMP-01 and AMP-02 cryogenic amplifiers, QPU-B1 and QPU-B2 qubit monitors | Timing jitter 0–10 ps, TWPA gain 18–24 dB, median T1 80–250 µs |
+| 5 · QPU tests | CTL-01 and CTL-02 control electronics, AMP-01 and AMP-02 cryogenic amplifiers, QPU-B1 and QPU-B2 qubit monitors, VNA-01 and VNA-02 network analyzers | Timing jitter 0–10 ps, TWPA gain 18–24 dB, median T1 80–250 µs |
 
 ### Raw materials and components
 
-The simulated inventory compares stock against the production plan. A low-stock warning can appear even when the plan is covered. Each layer also shows specifications, reorder levels and scheduled deliveries.
+The inventory examples below use the fault-injection test fixture in `src/sim.rs`. Normal startup replenishes low and missing items. The simulated inventory compares stock against the production plan. A low-stock warning can appear even when the plan is covered. Each layer also shows specifications, reorder levels and scheduled deliveries.
 
 | Layer | Material or component | On hand | Plan needs | Shortfall |
 | --- | --- | ---: | ---: | ---: |
@@ -45,7 +56,7 @@ The simulated inventory compares stock against the production plan. A low-stock 
 - **Outside limits** identifies a current breach and shows the measured value and relevant limit. Equipment in planned maintenance is excluded.
 - **Returned to range** lists completed excursions in the rolling ten-minute history, including duration, worst reading and time since recovery. Older events expire. A return to range alone cannot confirm a repair.
 
-For example, the simulation starts with CMP-02 cooling water near 23.8 °C and rising toward its 25 °C limit. Layer 4 shows an estimated crossing in about four minutes. Compare the compressor trend with DR-02 mixing chamber temperature and Layer 5’s QPU-B2 coherence readings. These projections estimate threshold crossings, not the probability of a machine failure.
+In the fault-injection test fixture, the simulation starts with CMP-02 cooling water near 23.8 °C and rising toward its 25 °C limit. Layer 4 shows an estimated crossing in about four minutes. Compare the compressor trend with DR-02 mixing chamber temperature and Layer 5’s QPU-B2 coherence readings. These projections estimate threshold crossings, not the probability of a machine failure.
 
 ## Monitoring a shift
 
@@ -97,11 +108,13 @@ Open **Scenarios**, select **Compressor heat rise** and click **Run scenario**. 
 | Dicing saw overheating | DCR-01 coolant flow drops | Spindle reaches 32 °C |
 | Chip alignment drift | FCB-01 alignment error increases | Bond force falls to 95 N |
 | Amplifier gain loss | AMP-01 TWPA gain falls | QPU-B1 readout error reaches 3% |
+| Weak wire bonds | WB-01 tool vibration increases | Pull strength reaches 30 mN |
+| Signal tester drift | VNA-01 cable loss rises | Resonance shift reaches 2 MHz |
 | Stable test bench | Normal fluctuations | No alert expected |
 
 QuantumGuard learns a baseline from the first 30 samples. Three consecutive readings outside that range trigger a sensor alert. In each simulated fault, the second signal changes later and reaches its process limit. QuantumGuard reports the observed lead time and shows **Back in range** after nine consecutive normal samples on both sensors. The lead time is measured during playback and does not guarantee future performance.
 
-Detection runs locally. With Rapid Router configured, QuantumGuard requests AI explanations for alerts. Expand **Evidence and next steps** to inspect each alert or choose **Ask AI about this run** for a summary. Synthetic scenarios do not send desktop notifications.
+The seven [scenario definitions and acceptance checks](src/scenarios.rs) are part of the source. Run `cargo test --offline demo_checks` for popup, recovery and prediction tests. Run `cargo test --offline healthy_shift_stays_quiet` for the one-hour startup check.
 
 Run `cargo test --offline` for scenario and layout checks. The optional `cargo test live_scenario_explanation -- --ignored` sends a simulated cooling alert to the configured AI service.
 

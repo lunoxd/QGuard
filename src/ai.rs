@@ -30,6 +30,10 @@ pub struct Card {
     pub explanation: String,
     pub actions: Vec<String>,
     pub owner: String,
+    /// The pattern the AI sees in the reading history.
+    pub pattern: String,
+    /// What the AI expects next if nothing is done; may be empty.
+    pub prediction: String,
     /// "MACHINE/Metric label" references, checked to exist.
     pub metrics: Vec<String>,
 }
@@ -129,6 +133,10 @@ fn prompt(sim: &Sim, found: &[Finding]) -> Vec<ChatMessage> {
                     "value": x.fmt(x.value),
                     "normal_range": format!("{} to {}", x.fmt(x.lo), x.fmt(x.hi)),
                     "trend_per_min": format!("{:+.*}", x.decimals + 1, x.slope_per_min(180)),
+                    "minutes_to_limit_at_this_rate": x.minutes_to_limit().map(|m| format!("{m:.0}")),
+                    // Oldest first, one sample a minute over the last ten minutes.
+                    "last_10_min_each_minute": x.history.iter().rev().step_by(60).take(11)
+                        .map(|p| x.fmt(p[1])).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
             })
         })
@@ -180,6 +188,8 @@ Rules:
 - Ignore planned maintenance unless it affects another problem.
 - Choose an owner role from staff who are on site; say if the usual role is away.
 - "metrics" lists up to 3 reading refs to chart, copied exactly from the snapshot's "ref" values.
+- Analyze the patterns in "last_10_min_each_minute": which reading started moving first, which follow it, and whether it is a steady drift, a step, a spike or noise. Put this in "pattern"; leave it empty for cards with no reading history, such as staffing or stock.
+- In "prediction", say what is likely to happen next and roughly when if nothing is done, using "minutes_to_limit_at_this_rate" as a fact and saying if the pattern makes it sooner or later. Leave it empty when the data cannot support a prediction.
 - Write plainly for a shift supervisor. Short sentences. No jargon the supervisor would not use.
 - Refer to equipment by plain name (e.g. "bench 2 fridge", "dicing saw"), not by ID.
 
@@ -196,6 +206,8 @@ Reply with one JSON object only:
     "explanation": "1–2 short sentences: what is happening and the likely cause (name the failure mode if it fits)",
     "actions": ["2–3 next steps, most important first, each under 12 words"],
     "owner": "name and role of the person on site who should act",
+    "pattern": "one sentence on the pattern in the readings",
+    "prediction": "one sentence: what happens next and roughly when, or empty",
     "metrics": ["MACHINE/Reading label"]
   }}]
 }}"#
@@ -224,6 +236,8 @@ struct RawCard {
     explanation: String,
     actions: Vec<String>,
     owner: String,
+    pattern: String,
+    prediction: String,
     metrics: Vec<String>,
 }
 
@@ -248,6 +262,8 @@ fn parse(text: &str, valid_refs: &[String]) -> Result<Vec<Card>, String> {
             explanation: c.explanation,
             actions: c.actions,
             owner: c.owner,
+            pattern: c.pattern,
+            prediction: c.prediction,
             // Only chart readings that exist.
             metrics: c.metrics.into_iter().filter(|r| valid_refs.contains(r)).take(3).collect(),
         })
@@ -268,6 +284,8 @@ fn rules_only(found: &[Finding], made_at: String, set: Vec<String>, reason: Stri
             explanation: f.text.clone(),
             actions: Vec::new(),
             owner: String::new(),
+            pattern: String::new(),
+            prediction: String::new(),
             metrics: f.metric_ref.iter().cloned().collect(),
         })
         .collect::<Vec<_>>();
@@ -301,9 +319,9 @@ mod live {
         let cards = parse(&text, &all_refs(&sim)).expect("parse");
         for c in cards {
             println!(
-                "\n[{}] {:?} {}\n  why: {}\n  steps: {:?}\n  owner: {}\n  charts: {:?}",
+                "\n[{}] {:?} {}\n  why: {}\n  pattern: {}\n  prediction: {}\n  steps: {:?}\n  owner: {}\n  charts: {:?}",
                 if c.kind == CardKind::Problem { "PROBLEM" } else { "WATCH" },
-                c.level, c.title, c.explanation, c.actions, c.owner, c.metrics
+                c.level, c.title, c.explanation, c.pattern, c.prediction, c.actions, c.owner, c.metrics
             );
         }
     }

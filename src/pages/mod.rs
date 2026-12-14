@@ -6,6 +6,25 @@ pub mod production;
 pub mod simulation;
 pub mod testing;
 
+use eframe::egui::{self, RichText, Ui};
+
+/// AI model picker shared by the sidebar and the Scenarios page.
+pub fn model_picker(ui: &mut Ui, id: &str, width: f32) {
+    let current = crate::llm::model();
+    egui::ComboBox::from_id_salt(("model", id))
+        .selected_text(RichText::new(crate::llm::model_name(&current)).family(crate::theme::medium()))
+        .width(width)
+        .truncate()
+        .show_ui(ui, |ui| {
+            for (i, (model, name)) in crate::llm::MODELS.iter().enumerate() {
+                let label = if i == 0 { format!("{name} · default") } else { name.to_string() };
+                if ui.selectable_label(current == *model, label).on_hover_text(*model).clicked() {
+                    crate::llm::set_model(model);
+                }
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

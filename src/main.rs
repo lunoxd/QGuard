@@ -7,8 +7,10 @@ mod pages;
 mod replay;
 mod scenarios;
 mod sim;
+mod sound;
 mod theme;
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Margin, RichText};
@@ -39,7 +41,12 @@ struct QuantumGuard {
     replay: pages::simulation::State,
     analyst: ai::Analyst,
     chat: chat::Chat,
-    ai_ready: bool,
+    /// Plant alerts already announced with a sound.
+    heard: HashSet<String>,
+    /// Scenario alerts already announced.
+    heard_replay: usize,
+    /// When the AI last started on a changed set of alerts.
+    last_auto_ai: Option<Instant>,
 }
 
 impl QuantumGuard {
@@ -57,8 +64,46 @@ impl QuantumGuard {
             replay: Default::default(),
             analyst: Default::default(),
             chat: Default::default(),
-            ai_ready: llm::LlmConfig::from_env().is_ok(),
+            heard: HashSet::new(),
+            heard_replay: 0,
+            last_auto_ai: None,
         }
+    }
+
+    /// Sound for alerts that are new since the last frame.
+    fn announce(&mut self, facts: &[findings::Finding]) {
+        let key = |f: &findings::Finding| format!("{}:{:?}", f.key, f.level);
+        let alerting: Vec<_> = facts.iter().filter(|f| f.level >= Level::Warning).collect();
+        let mut loudest = alerting.iter().filter(|f| !self.heard.contains(&key(f))).map(|f| f.level).max();
+        // Problems that clear and come back are announced again.
+        self.heard = alerting.iter().map(|f| key(f)).collect();
+
+        let replay_alerts = self.replay.replay.as_ref().map(|r| &r.alerts[..]).unwrap_or_default();
+        if replay_alerts.len() < self.heard_replay {
+            self.heard_replay = 0; // the run was reset or replaced
+        }
+        loudest = loudest.max(replay_alerts[self.heard_replay..].iter().map(|a| a.level).max());
+        self.heard_replay = replay_alerts.len();
+
+        if let Some(level) = loudest {
+            sound::alert(level);
+        }
+    }
+
+    /// Ask the AI again whenever the set of plant alerts changes, at most every 30 s.
+    fn auto_analyse(&mut self, facts: &[findings::Finding], ctx: &egui::Context) {
+        if self.analyst.busy() || !facts.iter().any(|f| f.level >= Level::Warning) {
+            return;
+        }
+        let set = findings::problem_set(facts);
+        if self.analyst.current.as_ref().is_some_and(|a| a.problem_set == set) {
+            return;
+        }
+        if self.last_auto_ai.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        self.last_auto_ai = Some(Instant::now());
+        self.analyst.start(&self.sim, ctx);
     }
 
     /// Advance the simulated plant in whole seconds of wall-clock time.
@@ -118,6 +163,10 @@ impl QuantumGuard {
         self.last_frame = Instant::now();
         self.replay.update(dt, ui.ctx());
 
+        if pages::simulation::notice(ui.ctx(), &mut self.replay) {
+            self.page = Page::Now;
+            self.chat.open = false;
+        }
         self.analyst.poll();
         self.chat.poll();
         // ⌘K opens or closes the assistant.
@@ -126,8 +175,14 @@ impl QuantumGuard {
         }
         let width = ui.available_width();
 
+        let facts = findings::detect(&self.sim);
+        self.announce(&facts);
+        if !cfg!(test) {
+            self.auto_analyse(&facts, ui.ctx());
+        }
+
         // Counts for the sidebar.
-        let problems = findings::detect(&self.sim).iter().filter(|f| f.level >= Level::Warning).count();
+        let problems = facts.iter().filter(|f| f.level >= Level::Warning).count();
         let line_issues = self.sim.materials.iter().filter(|m| m.stock() <= Stock::Short).count()
             + self
                 .sim
@@ -138,7 +193,8 @@ impl QuantumGuard {
         let equipment_issues =
             self.sim.machines.iter().filter(|m| matches!(m.state(), MachineState::Fault | MachineState::Warning)).count();
         let in_test = self.sim.qpus.iter().filter(|q| q.verdict == Verdict::Testing).count();
-        let replay_alerts = self.replay.replay.as_ref().map_or(0, |r| r.alerts.len());
+        let incident = self.replay.replay.as_ref().is_some_and(|r| !r.alerts.is_empty() && !r.recovered());
+        let alert_count = problems + usize::from(incident);
 
         egui::Panel::left("nav")
             .exact_size(if width < 1100.0 { 184.0 } else { 204.0 })
@@ -146,40 +202,41 @@ impl QuantumGuard {
             .frame(egui::Frame::new().fill(theme::SIDEBAR).inner_margin(Margin { left: 12, right: 12, top: 14, bottom: 12 }))
             .show(ui, |ui| {
                 ui.label(RichText::new("QuantumGuard").family(bold()).size(18.0).color(INK));
-                ui.label(theme::secondary("Simulated plant"));
+                ui.label(theme::secondary("Demo").size(13.));
+                if incident {
+                    theme::word(ui, Level::Warning, "Scenario alert");
+                } else if problems == 0 {
+                    theme::word(ui, Level::Good, "Plant healthy");
+                } else {
+                    ui.label(theme::secondary("Simulated plant"));
+                }
                 ui.add_space(10.0);
                 self.nav(ui, Page::Layers, "Layers", 0, Level::Neutral);
-                self.nav(ui, Page::Now, "Alerts", problems, Level::Critical);
+                self.nav(ui, Page::Now, "Alerts", alert_count, Level::Critical);
                 self.nav(ui, Page::Line, "Production", line_issues, Level::Warning);
                 self.nav(ui, Page::Equipment, "Machines", equipment_issues, Level::Warning);
                 self.nav(ui, Page::Testing, "QPU tests", in_test, Level::Neutral);
-                self.nav(ui, Page::Scenarios, "Scenarios", replay_alerts, Level::Warning);
+                self.nav(ui, Page::Scenarios, "Scenarios", 0, Level::Warning);
                 ui.add_space(16.0);
                 let ask = if self.chat.open { "Close AI" } else { "Ask AI  ⌘K" };
                 if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(RichText::new(ask).family(medium()))).clicked() {
                     self.chat.open = !self.chat.open;
                 }
-
-                if ui.available_height() < 95.0 {
-                    return;
+                ui.add_space(6.0);
+                let mut sounds = !sound::muted();
+                if ui.checkbox(&mut sounds, "Alert sounds").changed() {
+                    sound::set_muted(!sounds);
+                    if sounds {
+                        sound::preview();
+                    }
                 }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_space(14.0);
-                        ui.vertical(|ui| {
-                            if !self.ai_ready {
-                                ui.label(RichText::new("AI not set up").color(theme::WARNING));
-                            }
-                            ui.label(
-                                RichText::new(chrono::Local::now().format("%H:%M").to_string())
-                                    .family(bold())
-                                    .size(22.0)
-                                    .color(INK),
-                            );
-                            ui.label(RichText::new(chrono::Local::now().format("%a %d %b").to_string()).color(SECONDARY));
-                        });
+
+                if ui.available_height() >= 56. {
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                        pages::model_picker(ui, "sidebar", ui.available_width() - 8.);
+                        ui.label(theme::secondary("AI model").size(13.));
                     });
-                });
+                }
             });
 
         if self.chat.open && width < 1040.0 {
@@ -218,6 +275,7 @@ impl QuantumGuard {
                     match self.page {
                         Page::Layers => pages::layers::show(ui, &self.sim, &mut self.layers),
                         Page::Now => {
+                            pages::simulation::incident_panel(ui,&mut self.replay);
                             match pages::overview::show(ui, &self.sim, &self.analyst, &mut self.now) {
                                 pages::overview::Action::Analyse => self.analyst.start(&self.sim,ui.ctx()),
                                 pages::overview::Action::Open(layer,id) => {
@@ -376,7 +434,7 @@ mod layout_tests {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut app = QuantumGuard::new();
-        app.sim=Sim::new();
+        app.sim = Sim::new();
         app.page = Page::Now;
         app.analyst.current =
             Some(ai::Analysis { cards: vec![], made_at: "12:00".into(), source: ai::Source::Ai, problem_set: vec![] });

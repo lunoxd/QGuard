@@ -1,5 +1,5 @@
 use eframe::egui::{self, Align, Layout, RichText, Ui};
-use egui_plot::{Axis, Line, MarkerShape, Plot, PlotPoints, Points, Span, VLine};
+use egui_plot::{Axis, HLine, Line, MarkerShape, Plot, PlotPoints, Points, Span, VLine};
 
 use crate::replay::{self, AiState, Loading, Op, Replay, Setup, Source, WatchSpec};
 use crate::theme::{self, ACCENT, INK, Level, SECONDARY, bold, medium, secondary};
@@ -162,11 +162,22 @@ pub fn show(ui: &mut Ui, state: &mut State) -> bool {
     data_picker(ui, state);
     ui.add_space(24.0);
 
+    if state.replay.is_none() && state.loading.is_none() && state.error.is_none() {
+        theme::word(ui, Level::Good, "Ready · No scenario running");
+    }
+    let mut clear = false;
     if let Some(r) = &mut state.replay {
         let demo = matches!(r.setup.source, Source::Demo(_));
         if demo {
             theme::section(ui, &format!("Simulation · {}", r.setup.title));
-            ui.label(RichText::new(crate::scenarios::summary(r)).family(medium()).color(ACCENT));
+            if r.finished() {
+                let pass = crate::scenarios::passed(r);
+                theme::word(
+                    ui,
+                    if pass { Level::Good } else { Level::Warning },
+                    if pass { "Test passed · Expected behavior observed" } else { "Check result · Unexpected behavior" },
+                );
+            }
         } else if matches!(r.setup.source, Source::LeedsExcerpt) {
             theme::section(ui, "Recorded experiment · Leeds cryostat");
             if let Some(w) = r.watches.iter().find(|w| w.spec.column == "MC RuO2 T(K)") {
@@ -193,9 +204,14 @@ pub fn show(ui: &mut Ui, state: &mut State) -> bool {
             theme::section(ui, &r.setup.title);
         }
         controls(ui, r);
-        if r.cursor > 0 && ui.button("Ask AI about this run").clicked() {
-            explain = true;
-        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(secondary("AI model"));
+            crate::pages::model_picker(ui, "scenario", 190.);
+            if r.cursor > 0 && ui.button("Ask AI about this run").clicked() {
+                explain = true;
+            }
+            clear = ui.button("End scenario").clicked();
+        });
         ui.add_space(20.0);
         // Charts need the replay mutably and alerts too, so draw them one after another
         // in two columns when there is room.
@@ -213,6 +229,9 @@ pub fn show(ui: &mut Ui, state: &mut State) -> bool {
                 });
             });
         }
+    }
+    if clear {
+        state.replay = None;
     }
     explain
 }
@@ -281,8 +300,20 @@ fn data_picker(ui: &mut Ui, state: &mut State) {
                 ui.label(secondary(p.source.describe()));
             });
         } else if demo {
-            ui.label(secondary(format!("{} · 36 s at default speed", p.component)));
+            let rows = crate::scenarios::ROWS;
+            ui.label(secondary(format!("{} · {rows} s of readings · about 50 s at default speed", p.component)));
             ui.label(&p.about);
+            ui.collapsing("Test case", |ui| {
+                ui.label(format!("Expected result · {}", p.expect));
+                ui.label(format!("{} baseline samples · {} samples in total", p.baseline_rows, crate::scenarios::ROWS));
+                if let Some(f) = &p.failure {
+                    ui.label(format!("Process limit · {} {} {}", f.column, f.op.symbol(), f.value));
+                }
+                for w in &p.watch {
+                    ui.label(format!("{} ({})", w.label, w.unit));
+                }
+                ui.label(secondary("Source · src/scenarios.rs"));
+            });
         } else {
             ui.collapsing("Dataset details", |ui| {
                 ui.label(secondary(format!("{} · {}", p.component, p.expect)));
@@ -404,6 +435,8 @@ fn charts(ui: &mut Ui, r: &mut Replay) {
     let end = r.cursor.min(r.data.rows);
     let (x0, x1) = (r.x.first().copied().unwrap_or(0.0), r.x.last().copied().unwrap_or(1.0));
     let base_x = r.x.get(r.baseline_rows().min(r.data.rows.saturating_sub(1))).copied();
+    let warned_x = r.alerts.iter().find(|a| a.watch.is_some()).map(|a| a.x);
+    let limit = r.setup.failure.as_ref().filter(|_| matches!(r.setup.source, Source::Demo(_))).map(|f| (f.column.clone(), f.value));
     let mut remove = None;
 
     for wi in 0..r.watches.len() {
@@ -459,7 +492,15 @@ fn charts(ui: &mut Ui, r: &mut Replay) {
             .collect();
         let marks: Vec<[f64; 2]> = alert_rows.iter().filter_map(|&i| pts.iter().find(|p| p[0] == r.x[i]).copied()).collect();
         let (lo, hi) = (w.lo, w.hi);
-        Plot::new(("replay", wi, col))
+        let limit_y = limit.as_ref().filter(|(c, _)| *c == w.spec.column).map(|(_, v)| *v);
+        if let Some(y) = limit_y {
+            ui.label(RichText::new(format!("Process limit {}", w.fmt(y))).size(13.).color(theme::CRITICAL));
+        }
+        let mut plot = Plot::new(("replay", wi, col));
+        if let Some(y) = limit_y {
+            plot = plot.include_y(y);
+        }
+        plot
             .height(110.0)
             .allow_drag(false)
             .allow_zoom(false)
@@ -480,6 +521,12 @@ fn charts(ui: &mut Ui, r: &mut Replay) {
                 }
                 if let Some(bx) = base_x {
                     plot.add(VLine::new("Learning ends", bx).color(SECONDARY).width(1.0));
+                }
+                if let Some(wx) = warned_x {
+                    plot.add(VLine::new("Early warning", wx).color(theme::WARNING).width(1.5));
+                }
+                if let Some(y) = limit_y {
+                    plot.add(HLine::new("Process limit", y).color(theme::CRITICAL).width(1.2));
                 }
                 plot.line(Line::new(w.spec.label.clone(), PlotPoints::new(pts)).color(ACCENT).width(1.8));
                 if !marks.is_empty() {
@@ -515,65 +562,226 @@ fn charts(ui: &mut Ui, r: &mut Replay) {
     }
 }
 
-fn alerts(ui: &mut Ui, r: &mut Replay) {
-    theme::section(ui, &format!("Alerts ({})", r.alerts.len()));
-    if r.alerts.is_empty() {
-        ui.label(secondary(if r.cursor < r.baseline_rows() { "Learning what normal looks like first." } else { "None so far." }));
-        return;
+/// One quiet, non-modal popup per run. The scenario continues in the background.
+pub fn notice(ctx: &egui::Context, state: &mut State) -> bool {
+    let Some(run) = state.replay.as_mut() else { return false };
+    if !run.notice_visible(ctx.input(|i| i.time)) {
+        return false;
     }
-    let mut ask = None;
-    for (id, a) in r.alerts.iter().enumerate().rev() {
-        let title = match &a.ai {
-            AiState::Done { title, .. } => title.clone(),
-            _ => a.trigger.split(',').next().unwrap_or(&a.trigger).to_string(),
-        };
-        egui::Frame::new().fill(theme::SURFACE).corner_radius(8).inner_margin(12).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let kind = if a.watch.is_some() { "Sensor alert" } else { "Limit reached" };
-            let prefix = if matches!(r.setup.source, Source::Demo(_) | Source::LeedsExcerpt) {
-                format!("{} · ", r.setup.component)
-            } else {
-                String::new()
-            };
-            theme::word(ui, a.level, &format!("{prefix}{kind} · {:.1} {}", a.x, r.setup.x.label));
-            ui.add(egui::Label::new(RichText::new(title).family(medium()).size(16.)).wrap());
-            match &a.ai {
-                AiState::Waiting | AiState::Writing => {
-                    ui.label(secondary("AI is reviewing the readings…"));
-                }
-                AiState::Done { summary, .. } => {
-                    ui.label(summary);
-                }
-                _ => {}
-            }
-            egui::CollapsingHeader::new("Evidence and next steps").id_salt(("alert", id)).show(ui, |ui| {
-                ui.label(&a.trigger);
-                for item in &a.also {
-                    ui.label(item);
-                }
-                match &a.ai {
-                    AiState::Done { actions, .. } => {
-                        for action in actions {
-                            ui.label(format!("• {action}"));
-                        }
-                    }
-                    AiState::Failed(e) => {
-                        ui.label(secondary(format!("AI unavailable · {e}")));
-                        if ui.small_button("Retry AI").clicked() {
-                            ask = Some(id);
-                        }
-                    }
-                    AiState::NotSent => {
-                        if ui.small_button("Explain with AI").clicked() {
-                            ask = Some(id);
-                        }
-                    }
-                    _ => {}
-                }
+    let mut open = false;
+    let mut dismiss = false;
+    egui::Window::new("Scenario alert")
+        .anchor(egui::Align2::RIGHT_TOP, [-18., 18.])
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .movable(false)
+        .default_width(334.)
+        .show(ctx, |ui| {
+            ui.set_width(334.);
+            theme::word(ui, Level::Warning, &run.setup.component);
+            ui.label(RichText::new(&run.setup.title).family(medium()));
+            ui.label(run.alerts[0].trigger.split(',').next().unwrap_or_default());
+            ui.horizontal(|ui| {
+                open = ui.button("View analysis").clicked();
+                dismiss = ui.button("Dismiss").clicked();
             });
         });
+    if open || dismiss {
+        run.dismiss_notice();
     }
+    open
+}
+
+pub fn incident_panel(ui: &mut Ui, state: &mut State) {
+    theme::title(ui, "Alerts");
+    ui.label(secondary(format!("AI model · {}", crate::llm::model_name(&crate::llm::model()))));
+    if let Some(r) = state.replay.as_mut() {
+        if !r.alerts.is_empty() {
+            alerts(ui, r);
+            ui.add_space(8.);
+            ui.separator();
+        } else {
+            theme::word(ui, Level::Good, "Scenario · No alerts");
+        }
+    }
+}
+
+fn alerts(ui: &mut Ui, r: &mut Replay) {
+    if r.alerts.is_empty() {
+        theme::word(ui, Level::Good, if r.cursor < r.baseline_rows() { "Learning normal readings" } else { "No alerts" });
+        return;
+    }
+    let level = if r.recovered() { Level::Good } else { r.alerts.iter().map(|a| a.level).max().unwrap_or(Level::Warning) };
+    let mut ask = None;
+    egui::Frame::new().fill(theme::SURFACE).corner_radius(8).inner_margin(14).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let status = if r.recovered() {
+            "Back in range"
+        } else if r.finished() {
+            "Run complete"
+        } else {
+            "Unusual readings"
+        };
+        theme::word(ui, level, &format!("Scenario · {status}"));
+        ui.label(RichText::new(&r.setup.title).family(bold()).size(17.));
+        ui.label(secondary(&r.setup.component));
+        if matches!(r.setup.source, Source::Demo(_)) {
+            ui.label(crate::scenarios::summary(r));
+        }
+        let a = &r.alerts[0];
+        // The newest AI prediction wins; the straight-line estimate fills in until one arrives.
+        let ai_prediction = r.alerts.iter().rev().find_map(|a| match &a.ai {
+            AiState::Done { prediction, .. } if !prediction.trim().is_empty() => Some(prediction.clone()),
+            _ => None,
+        });
+        match ai_prediction.filter(|_| !r.recovered()) {
+            Some(p) => {
+                theme::word(ui, Level::Warning, "AI prediction");
+                ui.label(p);
+            }
+            None => {
+                if let Some(message) = crate::scenarios::prediction(r) {
+                    theme::word(ui, Level::Warning, &message);
+                }
+            }
+        }
+        ui.add_space(4.);
+        ui.label(RichText::new("First warning").family(medium()));
+        ui.label(&a.trigger);
+        match &a.ai {
+            AiState::Done { title, summary, actions, pattern, model, .. } => {
+                ui.label(RichText::new(format!("AI analysis · {title}")).family(medium()).color(ACCENT));
+                if !model.is_empty() {
+                    ui.label(secondary(format!("Written by {}", crate::llm::model_name(model))));
+                }
+                ui.label(summary);
+                if !pattern.is_empty() {
+                    ui.label(secondary(format!("Pattern · {pattern}")));
+                }
+                if !actions.is_empty() {
+                    ui.collapsing("Suggested checks", |ui| {
+                        for step in actions {
+                            ui.label(format!("• {step}"));
+                        }
+                    });
+                }
+            }
+            AiState::Failed(e) => {
+                ui.label(secondary("AI unavailable. Local checks are still running."));
+                ui.collapsing("Connection details", |ui| {
+                    ui.label(e);
+                });
+                if ui.small_button("Retry analysis").clicked() {
+                    ask = Some(0);
+                }
+            }
+            AiState::Waiting | AiState::Writing => {
+                ui.label(secondary(format!(
+                    "{} is reviewing the first warning…",
+                    crate::llm::model_name(&crate::llm::model())
+                )));
+            }
+            AiState::NotSent => {
+                if ui.button("Analyze with AI").clicked() {
+                    ask = Some(0);
+                }
+            }
+        }
+        egui::CollapsingHeader::new(format!("Event history ({})", r.alerts.len())).id_salt("history").show(ui, |ui| {
+            for (id, a) in r.alerts.iter().enumerate() {
+                ui.separator();
+                ui.label(secondary(format!("{:.1} {}", a.x, r.setup.x.label)));
+                ui.label(&a.trigger);
+                for t in &a.also {
+                    ui.label(t);
+                }
+                if id > 0 {
+                    match &a.ai {
+                        AiState::Done { summary, actions, pattern, prediction, .. } => {
+                            ui.label(summary);
+                            if !pattern.is_empty() {
+                                ui.label(secondary(format!("Pattern · {pattern}")));
+                            }
+                            if !prediction.is_empty() {
+                                ui.label(secondary(format!("Prediction · {prediction}")));
+                            }
+                            for step in actions {
+                                ui.label(step);
+                            }
+                        }
+                        AiState::Waiting | AiState::Writing => {
+                            ui.label(secondary("Analyzing…"));
+                        }
+                        _ => {
+                            if ui.small_button("Analyze this event").clicked() {
+                                ask = Some(id);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    });
     if let Some(id) = ask {
         r.ask_ai(id);
+    }
+}
+
+#[cfg(test)]
+mod demo_ui {
+    use super::*;
+    #[test]
+    fn popup_opens_analysis_and_shows_configured_model() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let case = crate::scenarios::Scenario::Wire;
+        let mut r = Replay::new(case.setup(), case.data());
+        r.run_to_end();
+        r.alerts[0].ai = AiState::Done { title: "Wire vibration".into(), summary: "Example analysis".into(), actions: vec![], pattern: String::new(), prediction: String::new(), model: "test-model".into() };
+        let mut state = State::default();
+        state.replay = Some(r);
+        let mut opened = false;
+        let mut frame = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760., 800.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    opened |= notice(ui.ctx(), &mut state);
+                    if opened {
+                        incident_panel(ui, &mut state);
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            out.shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.visual_bounding_rect().center())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        frame(vec![]);
+        let pos = frame(vec![]).iter().find(|(s, _)| s == "View analysis").unwrap().1;
+        for pressed in [true, false] {
+            frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        let result = frame(vec![]);
+        for expected in ["Example analysis", "test-model", "Layer 3"] {
+            assert!(result.iter().any(|(s, _)| s.contains(expected)), "{result:?}");
+        }
+        assert!(!result.iter().any(|(s, _)| s == "View analysis"));
     }
 }

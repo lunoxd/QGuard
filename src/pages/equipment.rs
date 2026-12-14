@@ -90,9 +90,10 @@ fn machine_row(ui: &mut Ui, m: &Machine, selected: bool) -> bool {
 
 fn lists(ui: &mut Ui, sim: &Sim, state: &mut State) {
     let attention: Vec<_> = sim.machines.iter().filter(|m| m.state() != MachineState::Running).collect();
-    theme::section(ui, "Check these machines");
     if attention.is_empty() {
-        ui.label(secondary("Nothing. All equipment is in range."));
+        theme::word(ui,Level::Good,"All machines in range");
+    } else {
+        theme::section(ui,"Check these machines");
     }
     for m in &attention {
         if machine_row(ui, m, m.id == state.selected) {
@@ -102,7 +103,7 @@ fn lists(ui: &mut Ui, sim: &Sim, state: &mut State) {
     ui.add_space(12.0);
     let ok = sim.machines.len() - attention.len();
     ui.horizontal(|ui| {
-        ui.label(secondary(format!("{ok} other machines in range.")));
+        ui.label(secondary(format!("{ok} machines in range.")));
         if ui.link(if state.show_all { "Hide" } else { "Show all" }).clicked() {
             state.show_all = !state.show_all;
         }

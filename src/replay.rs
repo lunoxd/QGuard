@@ -4,8 +4,7 @@
 //! inside a zip, or a local file. Rows are played back in order. Each watched
 //! reading gets a normal range learned from the first rows (padded percentiles). A reading
 //! that stays outside its range, or a row the dataset itself labels as a failure,
-//! raises an alert. The AI (via Rapid Router) writes the alert, and a macOS
-//! notification is sent.
+//! raises an alert. Show a single in-app notice and analyze the first event.
 
 use std::collections::VecDeque;
 use std::io::Read as _;
@@ -683,7 +682,17 @@ impl Watch {
 pub enum AiState {
     Waiting,
     Writing,
-    Done { title: String, summary: String, actions: Vec<String> },
+    Done {
+        title: String,
+        summary: String,
+        actions: Vec<String>,
+        /// The pattern the AI sees across the readings, e.g. which moved first.
+        pattern: String,
+        /// What the AI expects next if nothing changes; empty when it cannot tell.
+        prediction: String,
+        /// The model that wrote this analysis.
+        model: String,
+    },
     Failed(String),
     /// Not sent automatically (budget for this run used up).
     NotSent,
@@ -700,11 +709,10 @@ pub struct Alert {
     /// Other readings that tripped during the same event.
     pub also: Vec<String>,
     pub ai: AiState,
-    pub notified: bool,
 }
 
-/// Alerts the AI writes automatically per run; more can be asked for one by one.
-pub const AUTO_AI_ALERTS: usize = 6;
+/// Alerts the AI analyzes automatically per run; more can be asked for one by one.
+pub const AUTO_AI_ALERTS: usize = 5;
 /// Readings must stay out of range this many rows in a row before an alert.
 pub const PERSIST_ROWS: usize = 3;
 /// Readings that trip within this many rows of each other form one alert.
@@ -726,6 +734,8 @@ pub struct Replay {
     queue: VecDeque<usize>,
     pending: Option<(usize, Receiver<Result<AiState, String>>)>,
     pub ai_sent: usize,
+    notice_shown: bool,
+    notice_until: Option<f64>,
 }
 
 impl Replay {
@@ -754,6 +764,8 @@ impl Replay {
             queue: VecDeque::new(),
             pending: None,
             ai_sent: 0,
+            notice_shown: false,
+            notice_until: None,
         };
         for spec in r.setup.watch.clone() {
             r.add_watch(spec);
@@ -802,6 +814,8 @@ impl Replay {
         self.queue.clear();
         self.pending = None;
         self.ai_sent = 0;
+        self.notice_shown=false;
+        self.notice_until=None;
         self.failure_open = false;
         for w in &mut self.watches {
             w.streak = 0;
@@ -858,7 +872,7 @@ impl Replay {
         } else {
             AiState::NotSent
         };
-        self.alerts.push(Alert { row, x: self.x[row], level, trigger, watch, also: Vec::new(), ai, notified: false });
+        self.alerts.push(Alert { row, x: self.x[row], level, trigger, watch, also: Vec::new(), ai });
     }
 
     fn process(&mut self, row: usize) {
@@ -952,7 +966,12 @@ impl Replay {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = llm::chat(&cfg, &messages, true).and_then(|t| parse_alert(&t));
+            let r = llm::chat(&cfg, &messages, true).and_then(|t| parse_alert(&t)).map(|state| match state {
+                AiState::Done { title, summary, actions, pattern, prediction, .. } => {
+                    AiState::Done { title, summary, actions, pattern, prediction, model: cfg.model.clone() }
+                }
+                other => other,
+            });
             let _ = tx.send(r);
             ctx.request_repaint();
         });
@@ -960,19 +979,41 @@ impl Replay {
     }
 
     fn finish_alert(&mut self, id: usize, state: AiState) {
-        let title = self.setup.title.clone();
-        if matches!(self.setup.source, Source::Demo(_) | Source::LeedsExcerpt) { self.alerts[id].ai = state; return; }
-        let a = &mut self.alerts[id];
-        a.ai = state;
-        if a.notified {
-            return;
+        self.alerts[id].ai=state;
+    }
+
+    // Popup timing is wall-clock time, independent of playback speed.
+    pub fn notice_visible(&mut self, now:f64)->bool {
+        if !self.notice_shown && !self.alerts.is_empty(){
+            self.notice_shown=true;
+            self.notice_until=Some(now+9.);
         }
-        a.notified = true;
-        match &a.ai {
-            AiState::Done { title: t, summary, .. } => notify(&format!("QuantumGuard: {t}"), &title, summary),
-            // Without the AI, still alert with the rule's own words.
-            _ => notify("QuantumGuard alert", &title, &a.trigger),
+        self.notice_until.is_some_and(|until|now<until)
+    }
+
+    pub fn dismiss_notice(&mut self){self.notice_until=None;}
+
+    pub fn recovered(&self)->bool {
+        self.cursor>=9 && !self.alerts.is_empty() && !self.watches.is_empty() &&
+        !self.failure_open && self.watches.iter().all(|w|w.calm>=9)
+    }
+
+    /// Straight-line estimate from the ten readings before `upto` of when the
+    /// process-limit reading reaches its limit. Only the past is used.
+    pub fn trend_estimate(&self, upto: usize) -> Option<String> {
+        let rule = self.setup.failure.as_ref()?;
+        let w = self.watches.iter().find(|w| w.spec.column == rule.column)?;
+        if upto < 10 {
+            return None;
         }
+        let at = upto - 1;
+        let now = w.value(&self.data, at);
+        let span = self.x[at] - self.x[at - 9];
+        let ahead = (rule.value - now) / ((now - w.value(&self.data, at - 9)) / span);
+        // A flat reading gives a meaningless far-off date: only look ~20 windows ahead.
+        (ahead.is_finite() && ahead > 0.0 && ahead <= 20.0 * span.abs()).then(|| {
+            format!("{} reaches {} in about {:.0} {} at the current rate", w.spec.label, w.fmt(rule.value), ahead, self.setup.x.label)
+        })
     }
 
     fn alert_prompt(&self, id: usize) -> Vec<ChatMessage> {
@@ -983,17 +1024,20 @@ impl Replay {
             .watches
             .iter()
             .map(|w| {
-                let from = row.saturating_sub(30);
+                let from = row.saturating_sub(60);
                 let recent: Vec<String> = (from..=row).step_by(3).map(|r| w.fmt(w.value(&self.data, r))).collect();
                 json!({
                     "reading": w.spec.label,
                     "now": w.fmt(w.value(&self.data, row)),
                     "learned_normal_range": format!("{} to {}", w.fmt(w.lo), w.fmt(w.hi)),
-                    "last_30_rows_every_3rd": recent,
+                    "change_over_last_30_rows": w.fmt(w.value(&self.data, row) - w.value(&self.data, row.saturating_sub(30))),
+                    "last_60_rows_every_3rd": recent,
                 })
             })
             .collect();
         let earlier: Vec<_> = self.alerts[..id].iter().map(|e| format!("row {}: {}", e.row + 1, e.trigger)).collect();
+        let limit = self.setup.failure.as_ref().map(|f| format!("{}: {} {} {}", f.label, f.column, f.op.symbol(), f.value));
+        let estimate = self.trend_estimate(row + 1);
         let snapshot = json!({
             "dataset": self.setup.title,
             "component": self.setup.component,
@@ -1005,15 +1049,19 @@ impl Replay {
             "also_tripped_in_same_event": a.also,
             "readings": readings,
             "earlier_alerts_this_run": earlier,
+            "process_limit": limit,
+            "straight_line_estimate": estimate,
         });
         let system = format!(
             r#"You write real-time alerts for QuantumGuard, which monitors quantum-computer hardware and production equipment.
 A dataset is being replayed. Identify synthetic events as simulations. Use the source field to distinguish demo data from recordings. A monitoring rule just fired. Write the alert a technician sees.
 Use only the facts given. Do not invent readings, causes or events. Say plainly when the cause cannot be told from the data.
+Analyze the pattern in the recent readings: which reading moved first, whether others follow it, and whether the change is a steady drift, a step, a spike or noise.
+Then predict what happens next if nothing is done. Early prediction is the point: if "about" says one reading drives another and the driving reading is drifting steadily, predict that the driven reading will follow toward the process limit, even if it has not moved yet, and say it is a forecast. "straight_line_estimate", when present, extrapolates the last ten readings; use it as a fact, but say if the pattern suggests it is too early or too late. Leave "prediction" empty when the data cannot support one.
 Name the likely failure mode from this knowledge base when the evidence fits:
 {FAILURE_MODES}
 Reply with one JSON object:
-{{"title": "plain title, under 7 words", "summary": "one sentence: what happened and the likely cause", "actions": ["2–3 next steps, each under 12 words"]}}"#
+{{"title": "plain title, under 7 words", "summary": "one sentence: what happened and the likely cause", "pattern": "one sentence: the pattern across readings", "prediction": "one sentence: what is likely next and roughly when, or empty", "actions": ["2–3 next steps, each under 12 words"]}}"#
         );
         vec![ChatMessage::system(system), ChatMessage::user(serde_json::to_string_pretty(&snapshot).unwrap())]
     }
@@ -1027,6 +1075,8 @@ fn parse_alert(text: &str) -> Result<AiState, String> {
         summary: String,
         explanation: String,
         failure_mode: String,
+        pattern: String,
+        prediction: String,
         actions: Vec<String>,
     }
     let body = text.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```");
@@ -1034,20 +1084,7 @@ fn parse_alert(text: &str) -> Result<AiState, String> {
     if r.title.is_empty() {
         return Err("the AI reply had no title".into());
     }
-    Ok(AiState::Done { title: r.title, summary: r.summary, actions: r.actions })
-}
-
-/// Native macOS notification.
-pub fn notify(title: &str, subtitle: &str, body: &str) {
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let body: String = body.chars().take(220).collect();
-    let script = format!(
-        "display notification \"{}\" with title \"{}\" subtitle \"{}\" sound name \"Basso\"",
-        esc(&body),
-        esc(title),
-        esc(subtitle)
-    );
-    let _ = std::process::Command::new("osascript").arg("-e").arg(script).spawn();
+    Ok(AiState::Done { title: r.title, summary: r.summary, actions: r.actions, pattern: r.pattern, prediction: r.prediction, model: String::new() })
 }
 
 // ---------------------------------------------------------------- background loading
@@ -1112,9 +1149,9 @@ mod tests {
         let reply = llm::chat(&cfg, &r.alert_prompt(id), true).expect("chat");
         println!("trigger: {}\nreply in {:.1}s", r.alerts[id].trigger, t.elapsed().as_secs_f32());
         match parse_alert(&reply).expect("parse") {
-            AiState::Done { title, summary, actions } => {
-                println!("TITLE: {title}\nSUMMARY: {summary}\nSTEPS: {actions:?}");
-                notify(&format!("QuantumGuard: {title}"), "MetroPT-3 test", &summary);
+            AiState::Done { title, summary, actions, pattern, prediction, .. } => {
+                println!("TITLE: {title}\nSUMMARY: {summary}\nPATTERN: {pattern}\nPREDICTION: {prediction}\nSTEPS: {actions:?}");
+
             }
             _ => unreachable!(),
         }
@@ -1176,9 +1213,9 @@ mod scenario_ai {
         r.run_to_end();
         let reply=llm::chat(&cfg,&r.alert_prompt(0),true).expect("scenario AI");
         match parse_alert(&reply).unwrap() {
-            AiState::Done{title,summary,actions}=> {
+            AiState::Done{title,summary,actions,pattern,prediction,..}=> {
                 assert!(!title.is_empty() && !summary.is_empty() && !actions.is_empty());
-                println!("{title} · {summary}");
+                println!("{title} · {summary}\npattern: {pattern}\nprediction: {prediction}");
             }
             _=>panic!("Expected an explanation"),
         }
@@ -1204,5 +1241,49 @@ mod warming_test {
         assert!(r.alerts.iter().all(|a|a.row>=r.baseline_rows() && a.watch.is_some()));
         assert!((91.4..91.5).contains(&peak));
         assert!((r.cursor-30..r.cursor).all(|i|(w.lo..=w.hi).contains(&w.value(&r.data,i))));
+    }
+}
+
+#[cfg(test)]
+mod demo_checks {
+    use super::*;
+    use crate::scenarios::{self,Scenario};
+    #[test]
+    fn one_notice_and_analysis_per_run() {
+        for case in scenarios::ALL {
+            let mut r=Replay::new(case.setup(),case.data());
+            for _ in 0..2 {
+                let mut popups=0;
+                let mut predicted=false;
+                while !r.finished(){
+                    r.process(r.cursor);
+                    r.cursor+=1;
+                    if r.notice_visible(r.cursor as f64){
+                        popups+=1;
+                        r.dismiss_notice();
+                    }
+                    if scenarios::prediction(&r).is_some() {
+                        assert!(r.alerts.iter().all(|a|a.watch.is_some()));
+                        predicted=true;
+                    }
+                }
+                let fault=case!=Scenario::Healthy;
+                assert_eq!(popups,usize::from(fault));
+                assert_eq!(r.ai_sent,r.alerts.len().min(AUTO_AI_ALERTS));
+                assert_eq!(predicted,fault);
+                assert!(scenarios::passed(&r));
+                r.reset();
+            }
+        }
+    }
+
+    #[test]
+    fn notice_times_out_without_reopening(){
+        let case=Scenario::Cooling;
+        let mut r=Replay::new(case.setup(),case.data());
+        r.run_to_end();
+        assert!(r.notice_visible(3.));
+        assert!(!r.notice_visible(12.));
+        assert!(!r.notice_visible(50.));
     }
 }

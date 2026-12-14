@@ -4,10 +4,50 @@
 //! from `.env` (git-ignored):
 //!   RAPID_ROUTER_BASE_URL  https://rapidrouter.ai/api/v1
 //!   RAPID_ROUTER_API_KEY   the Rapid Router key
-//!   RAPID_ROUTER_MODEL     author/model id, e.g. openai/gpt-6-luna
+//!
+//! The model is picked in the app (sidebar or Scenarios page) and defaults to
+//! GPT-6 Luna. Every model in `MODELS` is served by Rapid Router.
 
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 use std::time::Duration;
+
+/// The default model: OpenAI GPT-6 Luna.
+pub const DEFAULT_MODEL: &str = "openai/gpt-6-luna";
+
+/// Models offered in the picker, as (Rapid Router id, display name). Default first.
+pub const MODELS: &[(&str, &str)] = &[
+    ("openai/gpt-6-luna", "GPT-6 Luna"),
+    ("openai/gpt-6.1-sol", "GPT-6.1 Sol"),
+    ("openai/gpt-6.1-terra", "GPT-6.1 Terra"),
+    ("openai/gpt-6-astra", "GPT-6 Astra"),
+    ("anthropic/claude-opus-5-5", "Claude Opus 5.5"),
+    ("anthropic/claude-sonnet-5-5", "Claude Sonnet 5.5"),
+    ("anthropic/claude-haiku-5-5", "Claude Haiku 5.5"),
+    ("google/gemini-4-carbon", "Gemini 4 Carbon"),
+    ("google/gemini-3.8-flash", "Gemini 3.8 Flash"),
+    ("x-ai/grok-4.7", "Grok 4.7"),
+    ("deepseek/deepseek-v4-pro-0813", "DeepSeek V4 Pro"),
+    ("moonshotai/kimi-k3.1-pro", "Kimi K3.1 Pro"),
+    ("qwen/qwen4-max", "Qwen 4 Max"),
+    ("z-ai/glm-5.3", "GLM 5.3"),
+];
+
+static SELECTED: Mutex<Option<String>> = Mutex::new(None);
+
+/// The model every AI call uses right now.
+pub fn model() -> String {
+    SELECTED.lock().unwrap().clone().unwrap_or_else(|| DEFAULT_MODEL.to_string())
+}
+
+pub fn set_model(id: &str) {
+    *SELECTED.lock().unwrap() = Some(id.to_string());
+}
+
+/// Friendly name for a model id; unknown ids are shown as they are.
+pub fn model_name(id: &str) -> &str {
+    MODELS.iter().find(|(m, _)| *m == id).map(|(_, n)| *n).unwrap_or(id)
+}
 
 #[derive(Debug, Clone)]
 pub struct LlmConfig {
@@ -28,7 +68,7 @@ impl LlmConfig {
         Ok(Self {
             base_url: get("RAPID_ROUTER_BASE_URL")?.trim_end_matches('/').to_string(),
             api_key: get("RAPID_ROUTER_API_KEY")?,
-            model: get("RAPID_ROUTER_MODEL")?,
+            model: model(),
         })
     }
 }

@@ -66,14 +66,19 @@ pub(super) fn headline(f: &Finding, sim: &Sim) -> String {
 
 pub fn show(ui: &mut Ui, sim: &Sim, analyst: &Analyst, state: &mut State) -> Action {
     let mut action = Action::None;
-    theme::title(ui, "Alerts");
     let facts = findings::detect(sim);
+    if !facts.iter().any(|f| f.level >= Level::Warning) {
+        theme::word(ui, Level::Good, "All plant checks passed");
+        ui.label(secondary("Plant checks run separately from scenarios."));
+        return action;
+    }
+    theme::section(ui, "Plant alerts");
     let active: Vec<_> = facts.iter().filter(|f| !f.watch && f.level >= Level::Warning).collect();
     let mut predicted: Vec<_> = facts.iter().filter(|f| eta(f, sim).is_some()).collect();
     predicted.sort_by(|a, b| eta(a, sim).partial_cmp(&eta(b, sim)).unwrap_or(std::cmp::Ordering::Equal));
     let near: Vec<_> = facts.iter().filter(|f| f.watch && eta(f, sim).is_none()).collect();
     ui.horizontal_wrapped(|ui| {
-        ui.label(secondary("Predictions assume the current trend continues."));
+        ui.label(secondary("AI reviews the reading patterns whenever the alerts change."));
         if analyst.busy() {
             ui.spinner();
             ui.label(secondary("Checking with AI…"));
@@ -128,6 +133,12 @@ pub fn show(ui: &mut Ui, sim: &Sim, analyst: &Analyst, state: &mut State) -> Act
                         }) {
                             ui.label(secondary(format!("AI advice · {}", a.made_at)));
                             ui.label(&c.explanation);
+                            if !c.pattern.is_empty() {
+                                ui.label(secondary(format!("Pattern · {}", c.pattern)));
+                            }
+                            if !c.prediction.is_empty() {
+                                ui.label(RichText::new(format!("AI prediction · {}", c.prediction)).color(Level::Warning.color()));
+                            }
                             for step in &c.actions {
                                 ui.label(format!("• {step}"));
                             }

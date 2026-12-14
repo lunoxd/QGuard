@@ -1009,3 +1009,19 @@ mod timeline {
         }
     }
 }
+
+#[cfg(test)]
+mod startup {
+    use super::*;
+    #[test]
+    fn healthy_shift_stays_quiet(){
+        let mut sim=Sim::healthy();
+        for i in 0..=3600 {
+            let alerts=crate::findings::detect(&sim);
+            assert!(alerts.is_empty(),"At {i}s: {alerts:?}");
+            sim.step();
+        }
+        assert_eq!(sim.production.failed,0);
+        assert_eq!(sim.machines.len(),20);
+    }
+}
