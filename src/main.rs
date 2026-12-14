@@ -12,31 +12,29 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Margin, RichText};
 
 use sim::{MachineState, Sim, Stock, Verdict};
-use theme::{Level, MUTED, TEXT};
+use theme::{bold, medium, Level, INK, SECONDARY};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    Overview,
-    Components,
-    Production,
-    Machines,
+    Now,
+    Line,
+    Equipment,
     Testing,
-    Simulation,
+    Replay,
 }
 
 struct QGuard {
     sim: Sim,
     last_tick: Instant,
-    page: Page,
-    production: pages::production::State,
-    machines: pages::machines::State,
-    testing: pages::testing::State,
-    analyst: ai::Analyst,
-    simulation: pages::simulation::State,
-    components: pages::components::State,
     last_frame: Instant,
-    /// Rapid Router model id, when Rapid Router is set up.
-    model: Option<String>,
+    page: Page,
+    now: pages::overview::State,
+    line: pages::production::State,
+    equipment: pages::equipment::State,
+    testing: pages::testing::State,
+    replay: pages::simulation::State,
+    analyst: ai::Analyst,
+    ai_ready: bool,
 }
 
 impl QGuard {
@@ -44,19 +42,19 @@ impl QGuard {
         Self {
             sim: Sim::new(),
             last_tick: Instant::now(),
-            page: Page::Overview,
-            production: Default::default(),
-            machines: Default::default(),
-            testing: Default::default(),
-            analyst: Default::default(),
-            simulation: Default::default(),
-            components: Default::default(),
             last_frame: Instant::now(),
-            model: llm::LlmConfig::from_env().ok().map(|c| c.model),
+            page: Page::Now,
+            now: Default::default(),
+            line: Default::default(),
+            equipment: Default::default(),
+            testing: Default::default(),
+            replay: Default::default(),
+            analyst: Default::default(),
+            ai_ready: llm::LlmConfig::from_env().is_ok(),
         }
     }
 
-    /// Advance the simulation in whole seconds of wall-clock time.
+    /// Advance the simulated plant in whole seconds of wall-clock time.
     fn tick(&mut self) {
         let mut steps = 0;
         while self.last_tick.elapsed() >= Duration::from_secs(1) {
@@ -68,23 +66,31 @@ impl QGuard {
         }
     }
 
-    fn nav_item(&mut self, ui: &mut egui::Ui, page: Page, title: &str, alert: Option<(Level, String)>) {
+    /// Sidebar entry: big name, and a count only when something needs attention.
+    fn nav(&mut self, ui: &mut egui::Ui, page: Page, name: &str, count: usize, level: Level) {
         let selected = self.page == page;
-        let resp = ui.add_sized(
-            [ui.available_width(), 34.0],
-            egui::Button::selectable(selected, RichText::new(title).size(15.0)),
-        );
-        if resp.clicked() {
+        let fill = if selected { theme::SURFACE } else { egui::Color32::TRANSPARENT };
+        let resp = egui::Frame::new()
+            .fill(fill)
+            .corner_radius(8)
+            .inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 10 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let family = if selected { bold() } else { medium() };
+                    ui.label(RichText::new(name).family(family).size(21.0).color(if selected { INK } else { SECONDARY }));
+                    if count > 0 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(count.to_string()).family(bold()).size(19.0).color(level.color()));
+                        });
+                    }
+                });
+            })
+            .response;
+        let resp = ui.interact(resp.rect, ui.scope_id().with(("nav", name)), egui::Sense::click());
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.page = page;
         }
-        if let Some((level, text)) = alert {
-            ui.horizontal(|ui| {
-                ui.add_space(12.0);
-                ui.label(RichText::new(level.icon()).small().color(level.color()));
-                ui.label(RichText::new(text).small().color(MUTED));
-            });
-        }
-        ui.add_space(6.0);
     }
 }
 
@@ -94,126 +100,77 @@ impl eframe::App for QGuard {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
         let dt = self.last_frame.elapsed().as_secs_f32().min(0.5);
         self.last_frame = Instant::now();
-        self.simulation.update(dt, ui.ctx());
+        self.replay.update(dt, ui.ctx());
 
-        // First analysis as soon as the app opens; afterwards only on request.
+        // First check as soon as the app opens; afterwards on request.
         if self.analyst.current.is_none() && !self.analyst.busy() {
             self.analyst.start(&self.sim, ui.ctx());
         }
-        self.analyst.poll(self.model.as_deref().unwrap_or(""));
-        let overview_issue = {
-            let n = findings::detect(&self.sim)
-                .iter()
-                .filter(|f| !f.watch && f.level >= Level::Warning)
-                .count();
-            Some(if n == 0 {
-                (Level::Good, "No problems".to_string())
-            } else {
-                (Level::Critical, format!("{n} problems now"))
-            })
-        };
+        self.analyst.poll();
 
-        // One-line alerts under each nav item, so problems show on every page.
-        let materials_issue = {
-            let n = self.sim.materials.iter().filter(|m| m.stock() <= Stock::Short).count();
-            let absent = self.sim.staff.iter().filter(|s| !s.attendance.on_site()).count();
-            Some(if n > 0 {
-                (Level::Critical, format!("{n} materials short, {absent} staff away"))
-            } else {
-                (Level::Good, format!("Materials ready, {absent} staff away"))
-            })
-        };
-        let machine_issue = {
-            let faults = self.sim.machines.iter().filter(|m| m.state() == MachineState::Fault).count();
-            let warns = self.sim.machines.iter().filter(|m| m.state() == MachineState::Warning).count();
-            Some(match (faults, warns) {
-                (0, 0) => (Level::Good, "All in range".to_string()),
-                (0, w) => (Level::Warning, format!("{w} out of range")),
-                (f, _) => (Level::Critical, format!("{f} in fault")),
-            })
-        };
-        let test_issue = {
-            let n = self.sim.qpus.iter().filter(|q| q.verdict == Verdict::Testing).count();
-            Some((Level::Neutral, format!("{n} QPUs in test")))
-        };
+        // Counts for the sidebar.
+        let problems = findings::detect(&self.sim).iter().filter(|f| !f.watch && f.level >= Level::Warning).count();
+        let line_issues = self.sim.materials.iter().filter(|m| m.stock() <= Stock::Short).count()
+            + self
+                .sim
+                .coverage
+                .iter()
+                .filter(|c| self.sim.staff.iter().filter(|s| s.area == c.area && s.attendance.on_site()).count() < c.required)
+                .count();
+        let equipment_issues = self
+            .sim
+            .machines
+            .iter()
+            .filter(|m| matches!(m.state(), MachineState::Fault | MachineState::Warning))
+            .count();
+        let in_test = self.sim.qpus.iter().filter(|q| q.verdict == Verdict::Testing).count();
+        let replay_alerts = self.replay.replay.as_ref().map_or(0, |r| r.alerts.len());
 
         egui::Panel::left("nav")
-            .exact_size(232.0)
+            .exact_size(250.0)
             .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::PANEL)
-                    .inner_margin(Margin { left: 16, right: 16, top: 22, bottom: 16 }),
-            )
+            .frame(egui::Frame::new().fill(theme::SIDEBAR).inner_margin(Margin { left: 16, right: 16, top: 28, bottom: 20 }))
             .show(ui, |ui| {
-                ui.label(RichText::new("QGuard").size(22.0).strong().color(theme::GOLD));
-                ui.label(RichText::new("QPU production line").color(MUTED));
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(chrono::Local::now().format("%a %d %b · %H:%M:%S").to_string())
-                        .small()
-                        .color(MUTED),
-                );
-                ui.add_space(24.0);
-
-                self.nav_item(ui, Page::Overview, "Overview", overview_issue);
-                let stack_issue = {
-                    let bad = self
-                        .sim
-                        .machines
-                        .iter()
-                        .filter(|m| m.component != sim::Component::Fab)
-                        .filter(|m| matches!(m.state(), MachineState::Fault | MachineState::Warning))
-                        .count();
-                    Some(if bad == 0 {
-                        (Level::Good, "Both benches in range".to_string())
-                    } else {
-                        (Level::Warning, format!("{bad} parts need attention"))
-                    })
-                };
-                self.nav_item(ui, Page::Components, "Components", stack_issue);
-                self.nav_item(ui, Page::Production, "Production", materials_issue);
-                self.nav_item(ui, Page::Machines, "Machines", machine_issue);
-                self.nav_item(ui, Page::Testing, "QPU testing", test_issue);
-                let sim_line = Some(self.simulation.summary());
-                self.nav_item(ui, Page::Simulation, "Simulation", sim_line);
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("QGuard").family(bold()).size(30.0).color(INK));
+                });
+                ui.add_space(28.0);
+                self.nav(ui, Page::Now, "Now", problems, Level::Critical);
+                self.nav(ui, Page::Line, "Line", line_issues, Level::Warning);
+                self.nav(ui, Page::Equipment, "Equipment", equipment_issues, Level::Warning);
+                self.nav(ui, Page::Testing, "Testing", in_test, Level::Neutral);
+                self.nav(ui, Page::Replay, "Replay", replay_alerts, Level::Warning);
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.label(
-                        RichText::new("All plant data is simulated.").small().color(MUTED),
-                    );
-                    let (level, text) = match &self.model {
-                        Some(m) => (Level::Good, format!("AI: {m} via Rapid Router")),
-                        None => (Level::Neutral, "Rapid Router not set up".to_string()),
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(level.icon()).small().color(level.color()));
-                        ui.label(RichText::new(text).small().color(TEXT));
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        ui.vertical(|ui| {
+                            if !self.ai_ready {
+                                ui.label(RichText::new("AI not set up").color(theme::WARNING));
+                            }
+                            ui.label(RichText::new(chrono::Local::now().format("%H:%M").to_string()).family(bold()).size(26.0).color(INK));
+                            ui.label(RichText::new(chrono::Local::now().format("%A %d %B").to_string()).color(SECONDARY));
+                        });
                     });
                 });
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin::same(28)))
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin { left: 44, right: 44, top: 36, bottom: 24 }))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    ui.set_max_width(1400.0);
+                    ui.set_max_width(1280.0);
                     match self.page {
-                        Page::Overview => {
-                            match pages::overview::show(ui, &self.sim, &self.analyst, self.model.as_deref()) {
-                                pages::overview::Action::Analyse => self.analyst.start(&self.sim, ui.ctx()),
-                                pages::overview::Action::OpenMachine(i) => {
-                                    self.machines.selected = i;
-                                    self.page = Page::Machines;
-                                }
-                                pages::overview::Action::None => {}
+                        Page::Now => {
+                            if let pages::overview::Action::Analyse = pages::overview::show(ui, &self.sim, &self.analyst, &mut self.now) {
+                                self.analyst.start(&self.sim, ui.ctx());
                             }
                         }
-                        Page::Components => pages::components::show(ui, &self.sim, &mut self.components),
-                        Page::Production => pages::production::show(ui, &self.sim, &mut self.production),
-                        Page::Machines => pages::machines::show(ui, &self.sim, &mut self.machines),
+                        Page::Line => pages::production::show(ui, &self.sim, &mut self.line),
+                        Page::Equipment => pages::equipment::show(ui, &self.sim, &mut self.equipment),
                         Page::Testing => pages::testing::show(ui, &self.sim, &mut self.testing),
-                        Page::Simulation => pages::simulation::show(ui, &mut self.simulation),
+                        Page::Replay => pages::simulation::show(ui, &mut self.replay),
                     }
                 });
             });
@@ -225,8 +182,8 @@ fn main() -> eframe::Result {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("QGuard")
-        .with_inner_size([1380.0, 880.0])
-        .with_min_inner_size([1120.0, 720.0]);
+        .with_inner_size([1440.0, 920.0])
+        .with_min_inner_size([1180.0, 760.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(icon);
     }

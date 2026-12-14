@@ -168,7 +168,6 @@ pub struct AreaCoverage {
     pub required: usize,
 }
 
-pub const SHIFT: &str = "Shift A · 06:00–14:00";
 
 fn staff() -> Vec<StaffMember> {
     use Attendance::*;
@@ -355,14 +354,6 @@ pub enum MachineState {
 }
 
 impl MachineState {
-    pub fn label(self) -> &'static str {
-        match self {
-            MachineState::Running => "Running",
-            MachineState::Warning => "Out of range",
-            MachineState::Fault => "Fault",
-            MachineState::Maintenance => "In maintenance",
-        }
-    }
     pub fn level(self) -> Level {
         match self {
             MachineState::Running => Level::Good,
@@ -786,7 +777,6 @@ impl Qpu {
 
 pub struct Stage {
     pub name: &'static str,
-    pub detail: &'static str,
     pub count: u32,
 }
 
@@ -844,10 +834,10 @@ impl Sim {
             passed,
             failed,
             stages: vec![
-                Stage { name: "Wafer fab", detail: "wafers in litho, deposition, etch", count: 6 },
-                Stage { name: "Dicing", detail: "dies waiting to be bonded", count: 14 },
-                Stage { name: "Packaging", detail: "chips in flip-chip and wiring", count: 3 },
-                Stage { name: "Cryo test", detail: "QPUs in a dilution refrigerator", count: 2 },
+                Stage { name: "Wafer fab", count: 6 },
+                Stage { name: "Dicing", count: 14 },
+                Stage { name: "Packaging", count: 3 },
+                Stage { name: "Cryo test", count: 2 },
             ],
         };
 

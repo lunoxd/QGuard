@@ -21,14 +21,6 @@ pub const WARNING: Color32 = Color32::from_rgb(0xA8, 0x5F, 0x00);
 pub const SERIOUS: Color32 = Color32::from_rgb(0xC2, 0x41, 0x0C);
 pub const CRITICAL: Color32 = Color32::from_rgb(0xC6, 0x28, 0x28);
 
-// Kept for older call sites.
-pub const TEXT: Color32 = INK;
-pub const MUTED: Color32 = SECONDARY;
-pub const GOLD: Color32 = ACCENT;
-pub const PANEL: Color32 = SURFACE;
-pub const RAISED: Color32 = HOVER;
-pub const HAIRLINE: Color32 = LINE;
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Level {
     Good,
@@ -46,15 +38,6 @@ impl Level {
             Level::Warning => WARNING,
             Level::Serious => SERIOUS,
             Level::Critical => CRITICAL,
-        }
-    }
-    pub fn icon(self) -> &'static str {
-        match self {
-            Level::Good => "●",
-            Level::Neutral => "○",
-            Level::Warning => "▲",
-            Level::Serious => "◆",
-            Level::Critical => "✖",
         }
     }
 }
@@ -95,16 +78,6 @@ pub fn word(ui: &mut Ui, level: Level, text: &str) {
     ui.label(RichText::new(text).family(medium()).color(level.color()));
 }
 
-/// Old helper name: status word.
-pub fn status(ui: &mut Ui, level: Level, label: &str) {
-    word(ui, level, label);
-}
-
-/// Kept for older call sites.
-pub fn heading(ui: &mut Ui, t: &str, _subtitle: &str) {
-    title(ui, t);
-}
-
 /// A full-width row with a status bar on the left. Returns the row's response (clickable).
 pub fn row(ui: &mut Ui, level: Level, selected: bool, add: impl FnOnce(&mut Ui)) -> Response {
     let fill = if selected { HOVER } else { SURFACE };
@@ -125,14 +98,6 @@ pub fn row(ui: &mut Ui, level: Level, selected: bool, add: impl FnOnce(&mut Ui))
     }
     ui.add_space(6.0);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// Kept for older call sites: a plain white surface.
-pub fn card() -> egui::Frame {
-    egui::Frame::new()
-        .fill(SURFACE)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(18))
 }
 
 /// Sequential ramp (one hue, light to dark) for magnitudes on a light surface.

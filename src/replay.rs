@@ -657,7 +657,7 @@ impl Watch {
 pub enum AiState {
     Waiting,
     Writing,
-    Done { title: String, summary: String, explanation: String, failure_mode: String, actions: Vec<String> },
+    Done { title: String, summary: String, actions: Vec<String> },
     Failed(String),
     /// Not sent automatically (budget for this run used up).
     NotSent,
@@ -986,7 +986,7 @@ Use only the facts given. Do not invent readings, causes or events. Say plainly 
 Name the likely failure mode from this knowledge base when the evidence fits:
 {FAILURE_MODES}
 Reply with one JSON object:
-{{"title": "under 8 words", "summary": "one sentence for a phone notification", "explanation": "2–3 short sentences", "failure_mode": "name or 'Unclear from the data'", "actions": ["2–3 concrete next steps"]}}"#
+{{"title": "plain title, under 7 words", "summary": "one sentence: what happened and the likely cause", "actions": ["2–3 next steps, each under 12 words"]}}"#
         );
         vec![ChatMessage::system(system), ChatMessage::user(serde_json::to_string_pretty(&snapshot).unwrap())]
     }
@@ -1007,13 +1007,7 @@ fn parse_alert(text: &str) -> Result<AiState, String> {
     if r.title.is_empty() {
         return Err("the AI reply had no title".into());
     }
-    Ok(AiState::Done {
-        title: r.title,
-        summary: r.summary,
-        explanation: r.explanation,
-        failure_mode: r.failure_mode,
-        actions: r.actions,
-    })
+    Ok(AiState::Done { title: r.title, summary: r.summary, actions: r.actions })
 }
 
 /// Native macOS notification.
@@ -1091,8 +1085,8 @@ mod tests {
         let reply = llm::chat(&cfg, &r.alert_prompt(id), true).expect("chat");
         println!("trigger: {}\nreply in {:.1}s", r.alerts[id].trigger, t.elapsed().as_secs_f32());
         match parse_alert(&reply).expect("parse") {
-            AiState::Done { title, summary, explanation, failure_mode, actions } => {
-                println!("TITLE: {title}\nSUMMARY: {summary}\nWHY: {explanation}\nMODE: {failure_mode}\nSTEPS: {actions:?}");
+            AiState::Done { title, summary, actions } => {
+                println!("TITLE: {title}\nSUMMARY: {summary}\nSTEPS: {actions:?}");
                 notify(&format!("QGuard: {title}"), "MetroPT-3 test", &summary);
             }
             _ => unreachable!(),

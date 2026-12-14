@@ -26,12 +26,7 @@ pub struct Card {
     pub kind: CardKind,
     pub level: Level,
     pub title: String,
-    pub component: String,
-    pub equipment: Vec<String>,
-    pub failure_mode: String,
     pub explanation: String,
-    pub evidence: Vec<String>,
-    pub impact: String,
     pub actions: Vec<String>,
     pub owner: String,
     /// "MACHINE/Metric label" references, checked to exist.
@@ -40,13 +35,12 @@ pub struct Card {
 
 #[derive(Clone)]
 pub enum Source {
-    Ai { model: String },
+    Ai,
     Rules { reason: String },
 }
 
 #[derive(Clone)]
 pub struct Analysis {
-    pub headline: String,
     pub cards: Vec<Card>,
     pub made_at: String,
     pub source: Source,
@@ -54,7 +48,7 @@ pub struct Analysis {
     pub problem_set: Vec<String>,
 }
 
-type Pending = (Receiver<Result<(String, Vec<Card>), String>>, Vec<String>, Vec<Finding>);
+type Pending = (Receiver<Result<Vec<Card>, String>>, Vec<String>, Vec<Finding>);
 
 #[derive(Default)]
 pub struct Analyst {
@@ -96,19 +90,13 @@ impl Analyst {
     }
 
     /// Collect a finished analysis, if any.
-    pub fn poll(&mut self, model: &str) {
+    pub fn poll(&mut self) {
         let Some((rx, _, _)) = &self.pending else { return };
         let Ok(result) = rx.try_recv() else { return };
         let (_, set, found) = self.pending.take().unwrap();
         let made_at = chrono::Local::now().format("%H:%M").to_string();
         self.current = Some(match result {
-            Ok((headline, cards)) => Analysis {
-                headline,
-                cards,
-                made_at,
-                source: Source::Ai { model: model.to_string() },
-                problem_set: set,
-            },
+            Ok(cards) => Analysis { cards, made_at, source: Source::Ai, problem_set: set },
             Err(reason) => rules_only(&found, made_at, set, reason),
         });
     }
@@ -189,26 +177,21 @@ Rules:
 - Ignore planned maintenance unless it affects another problem.
 - Choose an owner role from staff who are on site; say if the usual role is away.
 - "metrics" lists up to 3 reading refs to chart, copied exactly from the snapshot's "ref" values.
-- Write plainly for a shift supervisor. Short sentences.
+- Write plainly for a shift supervisor. Short sentences. No jargon the supervisor would not use.
+- Refer to equipment by plain name (e.g. "bench 2 fridge", "dicing saw"), not by ID.
 
 Knowledge base of failure modes:
 {FAILURE_MODES}
 
 Reply with one JSON object only:
 {{
-  "headline": "one sentence: the most important thing on the line right now",
   "cards": [{{
     "type": "problem" | "watch",
     "severity": "critical" | "serious" | "warning",
-    "title": "short title, under 9 words",
-    "component": "one of the five component names, or Materials, Staff, or Fab equipment",
-    "equipment": ["IDs involved"],
-    "failure_mode": "failure mode name from the knowledge base",
-    "explanation": "2–3 sentences: what is happening and the likely cause",
-    "evidence": ["facts with numbers, from the findings"],
-    "impact": "one sentence on what this does to QPU output, test results or schedule",
-    "actions": ["2–4 concrete next steps, in order"],
-    "owner": "role (and name if on site)",
+    "title": "under 7 words, equipment by plain name not ID, e.g. 'Bench 2 compressor running hot'",
+    "explanation": "1–2 short sentences: what is happening and the likely cause (name the failure mode if it fits)",
+    "actions": ["2–3 next steps, most important first, each under 12 words"],
+    "owner": "name and role of the person on site who should act",
     "metrics": ["MACHINE/Reading label"]
   }}]
 }}"#
@@ -223,8 +206,6 @@ Reply with one JSON object only:
 #[derive(Deserialize)]
 struct RawAnalysis {
     #[serde(default)]
-    headline: String,
-    #[serde(default)]
     cards: Vec<RawCard>,
 }
 
@@ -235,18 +216,13 @@ struct RawCard {
     kind: String,
     severity: String,
     title: String,
-    component: String,
-    equipment: Vec<String>,
-    failure_mode: String,
     explanation: String,
-    evidence: Vec<String>,
-    impact: String,
     actions: Vec<String>,
     owner: String,
     metrics: Vec<String>,
 }
 
-fn parse(text: &str, valid_refs: &[String]) -> Result<(String, Vec<Card>), String> {
+fn parse(text: &str, valid_refs: &[String]) -> Result<Vec<Card>, String> {
     // Tolerate a fenced reply even though JSON mode was requested.
     let body = text.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```");
     let raw: RawAnalysis =
@@ -263,22 +239,14 @@ fn parse(text: &str, valid_refs: &[String]) -> Result<(String, Vec<Card>), Strin
                 _ => Level::Warning,
             },
             title: c.title,
-            component: c.component,
-            equipment: c.equipment,
-            failure_mode: c.failure_mode,
             explanation: c.explanation,
-            evidence: c.evidence,
-            impact: c.impact,
             actions: c.actions,
             owner: c.owner,
             // Only chart readings that exist.
             metrics: c.metrics.into_iter().filter(|r| valid_refs.contains(r)).take(3).collect(),
         })
         .collect::<Vec<_>>();
-    if cards.is_empty() && raw.headline.is_empty() {
-        return Err("the AI reply had no cards".into());
-    }
-    Ok((raw.headline, cards))
+    Ok(cards)
 }
 
 /// Fallback when the AI is unavailable: one card per finding, no grouping.
@@ -290,20 +258,13 @@ fn rules_only(found: &[Finding], made_at: String, set: Vec<String>, reason: Stri
             kind: if f.watch { CardKind::Watch } else { CardKind::Problem },
             level: f.level,
             title: f.equipment.clone(),
-            component: f.component.map(|c| c.name().to_string()).unwrap_or_default(),
-            equipment: vec![f.equipment.clone()],
-            failure_mode: String::new(),
             explanation: f.text.clone(),
-            evidence: Vec::new(),
-            impact: String::new(),
             actions: Vec::new(),
             owner: String::new(),
             metrics: f.metric_ref.iter().cloned().collect(),
         })
         .collect::<Vec<_>>();
-    let n = cards.iter().filter(|c| c.kind == CardKind::Problem).count();
     Analysis {
-        headline: format!("{n} problems found by the built-in rules."),
         cards,
         made_at,
         source: Source::Rules { reason },
@@ -330,13 +291,12 @@ mod live {
         let t = std::time::Instant::now();
         let text = llm::chat(&cfg, &prompt(&sim, &found), true).expect("chat");
         println!("reply in {:.1}s", t.elapsed().as_secs_f32());
-        let (headline, cards) = parse(&text, &all_refs(&sim)).expect("parse");
-        println!("HEADLINE: {headline}");
+        let cards = parse(&text, &all_refs(&sim)).expect("parse");
         for c in cards {
             println!(
-                "\n[{}] {:?} {} | {} | {:?}\n  mode: {}\n  why: {}\n  impact: {}\n  steps: {:?}\n  owner: {}\n  charts: {:?}",
+                "\n[{}] {:?} {}\n  why: {}\n  steps: {:?}\n  owner: {}\n  charts: {:?}",
                 if c.kind == CardKind::Problem { "PROBLEM" } else { "WATCH" },
-                c.level, c.title, c.component, c.equipment, c.failure_mode, c.explanation, c.impact, c.actions, c.owner, c.metrics
+                c.level, c.title, c.explanation, c.actions, c.owner, c.metrics
             );
         }
     }
