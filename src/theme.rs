@@ -51,13 +51,13 @@ pub fn bold() -> FontFamily {
 
 /// Page title.
 pub fn title(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).family(bold()).size(34.0).color(INK));
-    ui.add_space(20.0);
+    ui.label(RichText::new(text).family(bold()).size(25.0).color(INK));
+    ui.add_space(14.0);
 }
 
 pub fn section(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).family(medium()).size(23.0).color(INK));
-    ui.add_space(8.0);
+    ui.label(RichText::new(text).family(medium()).size(18.0).color(INK));
+    ui.add_space(6.0);
 }
 
 pub fn secondary(text: impl Into<String>) -> RichText {
@@ -68,8 +68,49 @@ pub fn secondary(text: impl Into<String>) -> RichText {
 pub fn figure(ui: &mut Ui, value: &str, label: &str, color: Color32) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        ui.label(RichText::new(value).family(bold()).size(52.0).color(color));
-        ui.label(RichText::new(label).size(17.0).color(SECONDARY));
+        ui.label(RichText::new(value).family(bold()).size(30.0).color(color));
+        ui.label(RichText::new(label).size(15.0).color(SECONDARY));
+    });
+}
+
+/// A row of figures that wraps onto more lines when the window is narrow.
+pub fn figures(ui: &mut Ui, items: &[(String, &str, Color32)]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(26.0, 10.0);
+        for (value, label, color) in items {
+            figure(ui, value, label, *color);
+        }
+    });
+}
+
+/// Title that wraps, with a status word kept on the right.
+pub fn row_head(ui: &mut Ui, title: &str, size: f32, level: Level, status: &str) {
+    let word_w = 150.0_f32.min(ui.available_width() * 0.35);
+    ui.horizontal_top(|ui| {
+        let w = (ui.available_width() - word_w - ui.spacing().item_spacing.x).max(60.0);
+        ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.add(egui::Label::new(RichText::new(title).family(medium()).size(size)).wrap());
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            ui.add(egui::Label::new(RichText::new(status).family(medium()).color(level.color())).wrap());
+        });
+    });
+}
+
+/// Two columns side by side, or stacked when there is not room for both.
+pub fn split(ui: &mut Ui, left_share: f32, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+    let gap = 28.0;
+    if ui.available_width() < 860.0 {
+        left(ui);
+        ui.add_space(gap);
+        right(ui);
+        return;
+    }
+    let lw = ((ui.available_width() - gap) * left_share).floor();
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(egui::vec2(lw, 0.0), egui::Layout::top_down(egui::Align::Min), left);
+        ui.add_space((gap - ui.spacing().item_spacing.x * 2.0).max(0.0));
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0), egui::Layout::top_down(egui::Align::Min), right);
     });
 }
 
@@ -84,7 +125,7 @@ pub fn row(ui: &mut Ui, level: Level, selected: bool, add: impl FnOnce(&mut Ui))
     let inner = egui::Frame::new()
         .fill(fill)
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin { left: 20, right: 16, top: 12, bottom: 12 })
+        .inner_margin(Margin { left: 18, right: 14, top: 10, bottom: 10 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui);
@@ -137,16 +178,16 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Light);
     ctx.all_styles_mut(|style| {
         style.text_styles = [
-            (TextStyle::Heading, FontId::new(26.0, FontFamily::Proportional)),
-            (TextStyle::Body, FontId::new(18.0, FontFamily::Proportional)),
-            (TextStyle::Button, FontId::new(18.0, FontFamily::Proportional)),
-            (TextStyle::Small, FontId::new(15.0, FontFamily::Proportional)),
-            (TextStyle::Monospace, FontId::new(16.0, FontFamily::Monospace)),
+            (TextStyle::Heading, FontId::new(22.0, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(16.0, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(16.0, FontFamily::Proportional)),
+            (TextStyle::Small, FontId::new(13.5, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(14.5, FontFamily::Monospace)),
         ]
         .into();
         style.spacing.item_spacing = egui::vec2(12.0, 8.0);
-        style.spacing.button_padding = egui::vec2(16.0, 8.0);
-        style.spacing.interact_size.y = 34.0;
+        style.spacing.button_padding = egui::vec2(14.0, 6.0);
+        style.spacing.interact_size.y = 30.0;
 
         let v = &mut style.visuals;
         v.dark_mode = false;

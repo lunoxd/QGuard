@@ -1,8 +1,8 @@
 [package]
-name = "qguard"
+name = "quantumguard"
 version = "0.1.0"
 edition = "2024"
-description = "QGuard – QPU production monitoring"
+description = "QuantumGuard – QPU production monitoring"
 
 [dependencies]
 eframe = "0.38"
@@ -16,8 +16,8 @@ csv = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [package.metadata.bundle]
-name = "QGuard"
-identifier = "com.qguard.app"
+name = "QuantumGuard"
+identifier = "com.quantumguard.app"
 icon = ["assets/icon.icns"]
 category = "public.app-category.productivity"
 osx_minimum_system_version = "12.0"

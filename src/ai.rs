@@ -164,7 +164,7 @@ fn prompt(sim: &Sim, found: &[Finding]) -> Vec<ChatMessage> {
     });
 
     let system = format!(
-        r#"You are QGuard's plant analyst for a superconducting quantum processing unit (QPU) production line.
+        r#"You are QuantumGuard's plant analyst for a superconducting quantum processing unit (QPU) production line.
 Each cryogenic test bench is a stack of five components: {components}.
 Fab and back-end equipment, materials and staffing also affect production.
 

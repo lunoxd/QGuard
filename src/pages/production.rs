@@ -1,7 +1,7 @@
-use eframe::egui::{Align, Layout, RichText, Ui};
+use eframe::egui::{Align, Layout, Ui};
 
 use crate::sim::{Sim, Stock, Verdict};
-use crate::theme::{self, medium, secondary, Level, INK};
+use crate::theme::{self, secondary, Level, INK};
 
 #[derive(Default)]
 pub struct State {
@@ -10,41 +10,37 @@ pub struct State {
 }
 
 pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
-    theme::title(ui, "Line");
+    theme::title(ui, "Production today");
 
     let p = &sim.production;
     let in_test = sim.qpus.iter().filter(|q| q.verdict == Verdict::Testing).count();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 64.0;
-        theme::figure(ui, &format!("{}/{}", p.passed, p.target), "passed today", INK);
-        theme::figure(ui, &in_test.to_string(), "in test", INK);
-        theme::figure(ui, &p.failed.to_string(), "failed today", if p.failed > 0 { theme::CRITICAL } else { INK });
-        for s in p.stages.iter().filter(|s| s.name != "Cryo test") {
-            theme::figure(ui, &s.count.to_string(), &s.name.to_lowercase(), INK);
-        }
-    });
-    ui.add_space(32.0);
+    let stage_labels: Vec<String> = p.stages.iter().filter(|s| s.name != "Cryo test").map(|s| s.name.to_lowercase()).collect();
+    let mut items = vec![
+        (format!("{}/{}", p.passed, p.target), "passed today", INK),
+        (in_test.to_string(), "in test", INK),
+        (p.failed.to_string(), "failed today", if p.failed > 0 { theme::CRITICAL } else { INK }),
+    ];
+    for (s, label) in p.stages.iter().filter(|s| s.name != "Cryo test").zip(stage_labels.iter()) {
+        items.push((s.count.to_string(), label.as_str(), INK));
+    }
+    theme::figures(ui, &items);
+    ui.add_space(26.0);
 
     // ---- Materials: problems first, the rest on request.
     let mut issues: Vec<_> = sim.materials.iter().filter(|m| m.stock() != Stock::Available).collect();
     issues.sort_by_key(|m| m.stock());
     let ok = sim.materials.len() - issues.len();
-    theme::section(ui, "Materials");
+    ui.collapsing(format!("Material alerts ({})",issues.len()), |ui| {
     for m in &issues {
         let stock = m.stock();
         theme::row(ui, stock.level(), false, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(m.name).family(medium()).size(20.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let w = match stock {
-                        Stock::Out => "Out",
-                        Stock::Short => "Short",
-                        Stock::Low => "Low",
-                        Stock::Available => "OK",
-                    };
-                    theme::word(ui, stock.level(), w);
-                });
-            });
+            let w = match stock {
+                Stock::Out => "Out",
+                Stock::Short => "Short",
+                Stock::Low => "Low",
+                Stock::Available => "OK",
+            };
+            theme::row_head(ui, m.name, 18.0, stock.level(), w);
             let delivery = m.next_delivery.map(|d| format!(" · delivery {d}")).unwrap_or_else(|| " · no delivery booked".into());
             ui.label(secondary(format!("{} {u} on hand, plan needs {} {u}{delivery}", qty(m.on_hand), qty(m.needed), u = m.unit)));
         });
@@ -66,14 +62,12 @@ pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
             });
         }
     }
-    ui.add_space(32.0);
+    });
+    ui.add_space(10.0);
 
     // ---- People: understaffed areas and who is away.
     let on_site = sim.staff.iter().filter(|s| s.attendance.on_site()).count();
-    ui.horizontal(|ui| {
-        theme::section(ui, "People");
-        ui.label(RichText::new(format!("{on_site} of {} on site", sim.staff.len())).size(20.0));
-    });
+    ui.collapsing(format!("Staffing · {on_site} of {} on site",sim.staff.len()),|ui| {
     for c in &sim.coverage {
         let have = sim.staff.iter().filter(|s| s.area == c.area && s.attendance.on_site()).count();
         if have >= c.required {
@@ -81,12 +75,7 @@ pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
         }
         let level = if have == 0 { Level::Critical } else { Level::Warning };
         theme::row(ui, level, false, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(c.area).family(medium()).size(20.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    theme::word(ui, level, &format!("{have} of {} needed", c.required));
-                });
-            });
+            theme::row_head(ui, c.area, 18.0, level, &format!("{have} of {} needed", c.required));
             let away: Vec<_> = sim
                 .staff
                 .iter()
@@ -108,7 +97,7 @@ pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
     if state.all_people {
         ui.add_space(6.0);
         for s in &sim.staff {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(s.name);
                 ui.label(secondary(s.role));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -117,6 +106,7 @@ pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
             });
         }
     }
+    });
 }
 
 fn qty(v: f64) -> String {

@@ -56,8 +56,8 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            presets: replay::presets(),
-            choice: 1,
+            presets: crate::scenarios::ALL.into_iter().map(|s|s.setup()).chain(replay::presets()).collect(),
+            choice: 0,
             custom: Custom::default(),
             loading: None,
             error: None,
@@ -119,6 +119,7 @@ impl State {
         };
         Ok(Setup {
             title: match &source {
+                Source::Demo(_) => unreachable!(),
                 Source::HuggingFace { dataset, .. } => dataset.clone(),
                 Source::File { location, .. } => location.rsplit('/').next().unwrap_or(location).to_string(),
             },
@@ -154,24 +155,33 @@ pub fn show(ui: &mut Ui, state: &mut State) {
 
     if let Some(r) = &mut state.replay {
         controls(ui, r);
-        ui.add_space(24.0);
-        let gap = 32.0;
-        let left = ((ui.available_width() - gap) * 0.6).floor();
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(egui::vec2(left, 0.0), Layout::top_down(Align::Min), |ui| charts(ui, r));
-            ui.add_space(gap);
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0), Layout::top_down(Align::Min), |ui| alerts(ui, r));
-        });
+        ui.add_space(20.0);
+        // Charts need the replay mutably and alerts too, so draw them one after another
+        // in two columns when there is room.
+        if ui.available_width() < 860.0 {
+            charts(ui, r);
+            ui.add_space(20.0);
+            alerts(ui, r);
+        } else {
+            let gap = 28.0;
+            let left = ((ui.available_width() - gap) * 0.6).floor();
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(egui::vec2(left, 0.0), Layout::top_down(Align::Min), |ui| charts(ui, r));
+                ui.add_space(gap);
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0), Layout::top_down(Align::Min), |ui| alerts(ui, r));
+            });
+        }
     }
 }
 
 fn data_picker(ui: &mut Ui, state: &mut State) {
     let n = state.presets.len();
     let current = if state.choice < n { state.presets[state.choice].title.clone() } else { "Your own data".to_string() };
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("dataset")
             .selected_text(RichText::new(current).family(medium()))
-            .width(520.0)
+            .width((ui.available_width() - 120.0).clamp(240.0, 520.0))
+            .truncate()
             .show_ui(ui, |ui| {
                 for (i, p) in state.presets.iter().enumerate() {
                     ui.selectable_value(&mut state.choice, i, &p.title);
@@ -199,7 +209,7 @@ fn data_picker(ui: &mut Ui, state: &mut State) {
     if state.choice < n {
         let p = &state.presets[state.choice];
         ui.label(secondary(format!("{} · {}", p.component, p.expect)));
-        ui.label(&p.about);
+        ui.add(egui::Label::new(&p.about).wrap());
     } else {
         custom_form(ui, &mut state.custom);
     }
@@ -217,24 +227,24 @@ fn custom_form(ui: &mut Ui, c: &mut Custom) {
         match c.kind {
             CustomKind::File => {
                 ui.label("Link or path");
-                ui.add(egui::TextEdit::singleline(&mut c.location).desired_width(600.0));
+                ui.add(egui::TextEdit::singleline(&mut c.location).desired_width(ui.available_width().min(600.0)));
                 ui.end_row();
                 ui.label("File in zip");
-                ui.add(egui::TextEdit::singleline(&mut c.zip_member).hint_text("optional").desired_width(600.0));
+                ui.add(egui::TextEdit::singleline(&mut c.zip_member).hint_text("optional").desired_width(ui.available_width().min(600.0)));
                 ui.end_row();
             }
             CustomKind::HuggingFace => {
                 ui.label("Dataset");
-                ui.add(egui::TextEdit::singleline(&mut c.dataset).hint_text("owner/name").desired_width(600.0));
+                ui.add(egui::TextEdit::singleline(&mut c.dataset).hint_text("owner/name").desired_width(ui.available_width().min(600.0)));
                 ui.end_row();
                 ui.label("Config, split");
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut c.config).desired_width(180.0));
-                    ui.add(egui::TextEdit::singleline(&mut c.split).desired_width(180.0));
+                    ui.add(egui::TextEdit::singleline(&mut c.config).desired_width((ui.available_width() / 2.0 - 12.0).min(180.0)));
+                    ui.add(egui::TextEdit::singleline(&mut c.split).desired_width((ui.available_width() / 2.0 - 12.0).min(180.0)));
                 });
                 ui.end_row();
                 ui.label("Only rows where");
-                ui.add(egui::TextEdit::singleline(&mut c.filter).hint_text("optional, e.g. \"engine\"=1").desired_width(600.0));
+                ui.add(egui::TextEdit::singleline(&mut c.filter).hint_text("optional, e.g. \"engine\"=1").desired_width(ui.available_width().min(600.0)));
                 ui.end_row();
             }
         }
@@ -256,7 +266,7 @@ fn custom_form(ui: &mut Ui, c: &mut Custom) {
 }
 
 fn controls(ui: &mut Ui, r: &mut Replay) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let label = if r.playing { "Pause" } else if r.finished() { "Play again" } else { "Play" };
         if ui.add(egui::Button::new(RichText::new(label).family(medium())).min_size(egui::vec2(110.0, 38.0))).clicked() {
             if r.finished() {
@@ -307,7 +317,7 @@ fn charts(ui: &mut Ui, r: &mut Replay) {
         let w = &mut r.watches[wi];
         let out = current.is_finite() && (current < w.lo || current > w.hi);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&w.spec.label).size(17.0).color(SECONDARY));
+            ui.add(egui::Label::new(RichText::new(&w.spec.label).size(15.0).color(SECONDARY)).truncate());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("Remove").clicked() {
                     remove = Some(w.col);
@@ -316,9 +326,9 @@ fn charts(ui: &mut Ui, r: &mut Replay) {
         });
         if current.is_finite() {
             let color = if out { theme::WARNING } else { INK };
-            ui.label(RichText::new(w.fmt(current)).family(bold()).size(30.0).color(color));
+            ui.label(RichText::new(w.fmt(current)).family(bold()).size(24.0).color(color));
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(secondary("Normal"));
             let speed = ((w.hi - w.lo).abs() / 200.0).max(1e-6);
             ui.add(egui::DragValue::new(&mut w.lo).speed(speed).max_decimals(4));
@@ -342,7 +352,7 @@ fn charts(ui: &mut Ui, r: &mut Replay) {
         let marks: Vec<[f64; 2]> = alert_rows.iter().filter_map(|&i| pts.iter().find(|p| p[0] == r.x[i]).copied()).collect();
         let (lo, hi) = (w.lo, w.hi);
         Plot::new(("replay", wi, col))
-            .height(130.0)
+            .height(110.0)
             .allow_drag(false)
             .allow_zoom(false)
             .allow_scroll(false)
@@ -400,7 +410,7 @@ fn alerts(ui: &mut Ui, r: &mut Replay) {
             _ => a.trigger.split(',').next().unwrap_or(&a.trigger).to_string(),
         };
         theme::row(ui, a.level, false, |ui| {
-            ui.label(RichText::new(title).family(medium()).size(19.0));
+            ui.add(egui::Label::new(RichText::new(title).family(medium()).size(17.0)).wrap());
             ui.label(secondary(format!("Row {} · {:.1} {}", a.row + 1, a.x, r.setup.x.label)));
             match &a.ai {
                 AiState::Waiting | AiState::Writing => {
@@ -410,9 +420,9 @@ fn alerts(ui: &mut Ui, r: &mut Replay) {
                     });
                 }
                 AiState::Done { summary, actions, .. } => {
-                    ui.label(summary);
+                    ui.add(egui::Label::new(summary).wrap());
                     if let Some(step) = actions.first() {
-                        ui.label(RichText::new(format!("Do: {step}")).family(medium()));
+                        ui.add(egui::Label::new(RichText::new(format!("Do: {step}")).family(medium())).wrap());
                     }
                 }
                 AiState::Failed(e) => {

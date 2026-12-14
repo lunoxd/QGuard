@@ -1,4 +1,4 @@
-use eframe::egui::{self, Align, Layout, RichText, Sense, Stroke, Ui};
+use eframe::egui::{self, RichText, Sense, Stroke, Ui};
 
 use crate::sim::{Qpu, Sim, Verdict, GRID_COLS, QUBITS, TEST_STAGES};
 use crate::theme::{self, bold, medium, secondary, Level, ACCENT, INK};
@@ -22,33 +22,43 @@ fn verdict(q: &Qpu) -> (Level, String) {
 }
 
 pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
-    theme::title(ui, "Testing");
+    theme::title(ui, "QPU test results");
 
     let done: Vec<_> = sim.qpus.iter().filter(|q| q.verdict != Verdict::Testing).collect();
     let passed = done.iter().filter(|q| q.verdict == Verdict::Pass).count();
     let failed = done.len() - passed;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 64.0;
-        theme::figure(ui, &passed.to_string(), "passed", INK);
-        theme::figure(ui, &failed.to_string(), "failed", if failed > 0 { theme::CRITICAL } else { INK });
-        let y = if done.is_empty() { "–".into() } else { format!("{:.0}%", 100.0 * passed as f64 / done.len() as f64) };
-        theme::figure(ui, &y, "yield", INK);
-        theme::figure(ui, &(sim.qpus.len() - done.len()).to_string(), "in test", INK);
-    });
-    ui.add_space(28.0);
+    let y = if done.is_empty() { "–".into() } else { format!("{:.0}%", 100.0 * passed as f64 / done.len() as f64) };
+    theme::figures(ui, &[
+        (passed.to_string(), "passed", INK),
+        (failed.to_string(), "failed", if failed > 0 { theme::CRITICAL } else { INK }),
+        (y, "yield", INK),
+        ((sim.qpus.len() - done.len()).to_string(), "in test", INK),
+    ]);
+    ui.add_space(22.0);
 
-    let gap = 32.0;
-    let left = ((ui.available_width() - gap) * 0.4).floor();
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(egui::vec2(left, 0.0), Layout::top_down(Align::Min), |ui| {
+    if ui.available_width()<860. {
+        egui::ComboBox::from_id_salt("unit").width(ui.available_width()).selected_text(&state.selected).show_ui(ui,|ui|{
+            for q in sim.qpus.iter().rev(){
+                ui.selectable_value(&mut state.selected,q.serial.clone(),format!("{} · {} · {}",q.serial,q.fridge,verdict(q).1));
+            }
+        });
+        if let Some(q)=sim.qpus.iter().find(|q|q.serial==state.selected){
+            ui.label(secondary(format!("{} · batch {}",q.fridge,q.batch)));
+            unit(ui,q);
+        }
+        return;
+    }
+    // The detail column reads a copy; a new selection shows on the next frame.
+    let shown = state.selected.clone();
+    theme::split(
+        ui,
+        0.4,
+        |ui| {
             theme::section(ui, "Units");
             for q in sim.qpus.iter().rev() {
                 let (level, text) = verdict(q);
                 let clicked = theme::row(ui, level, q.serial == state.selected, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&q.serial).family(medium()).size(19.0));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| theme::word(ui, level, &text));
-                    });
+                    theme::row_head(ui, &q.serial, 17.0, level, &text);
                     ui.label(secondary(format!("{} · batch {}", q.fridge, q.batch)));
                 })
                 .clicked();
@@ -56,21 +66,20 @@ pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
                     state.selected = q.serial.clone();
                 }
             }
-        });
-        ui.add_space(gap);
-        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0), Layout::top_down(Align::Min), |ui| {
-            if let Some(q) = sim.qpus.iter().find(|q| q.serial == state.selected) {
+        },
+        |ui| {
+            if let Some(q) = sim.qpus.iter().find(|q| q.serial == shown) {
                 unit(ui, q);
             }
-        });
-    });
+        },
+    );
 }
 
 fn unit(ui: &mut Ui, q: &Qpu) {
     let (level, text) = verdict(q);
     theme::section(ui, &q.serial);
     let color = if q.verdict == Verdict::Testing { INK } else { level.color() };
-    ui.label(RichText::new(text).family(bold()).size(30.0).color(color));
+    ui.label(RichText::new(text).family(bold()).size(26.0).color(color));
     ui.add_space(6.0);
 
     if q.verdict == Verdict::Testing {
@@ -88,30 +97,27 @@ fn unit(ui: &mut Ui, q: &Qpu) {
     if !measured.is_empty() {
         measured.sort_by_key(|c| c.pass);
         theme::section(ui, "Results");
-        egui::Grid::new(("checks", &q.serial)).num_columns(3).spacing([24.0, 10.0]).show(ui, |ui| {
-            for c in measured {
+        for c in measured {
+            ui.horizontal_wrapped(|ui|{
                 ui.label(c.label);
                 ui.label(RichText::new(&c.value).family(medium()));
-                if c.pass {
-                    theme::word(ui, Level::Good, "Pass");
-                } else {
-                    theme::word(ui, Level::Critical, &format!("Fail, needs {}", c.limit));
-                }
-                ui.end_row();
-            }
-        });
+                if c.pass { theme::word(ui,Level::Good,"Pass"); }
+                else {theme::word(ui,Level::Critical,&format!("Fail · needs {}",c.limit));}
+            });
+        }
         ui.add_space(16.0);
     }
 
     if q.done(2) {
-        theme::section(ui, "Qubits");
-        qubit_map(ui, q);
+        ui.collapsing("Qubit map", |ui|qubit_map(ui,q));
     }
 }
 
 fn qubit_map(ui: &mut Ui, q: &Qpu) {
     let measured = q.done(3);
-    let (cell, gap) = (58.0, 6.0);
+    // Cells shrink with the space available.
+    let gap = 5.0;
+    let cell = ((ui.available_width() - gap * (GRID_COLS - 1) as f32) / GRID_COLS as f32).clamp(34.0, 54.0);
     let rows = QUBITS / GRID_COLS;
     let size = egui::vec2(GRID_COLS as f32 * (cell + gap) - gap, rows as f32 * (cell + gap) - gap);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -132,7 +138,7 @@ fn qubit_map(ui: &mut Ui, q: &Qpu) {
         if resp.hovered() {
             p.rect_stroke(cr, 6, Stroke::new(2.0, INK), egui::StrokeKind::Outside);
         }
-        p.text(cr.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::new(16.0, medium()), ink);
+        p.text(cr.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::new((cell * 0.3).clamp(11.0, 16.0), medium()), ink);
         resp.on_hover_ui(|ui| {
             ui.label(RichText::new(format!("Qubit Q{i}")).family(medium()));
             if !qb.working {

@@ -1,9 +1,11 @@
 mod ai;
+mod chat;
 mod findings;
 mod knowledge;
 mod llm;
 mod pages;
 mod replay;
+mod scenarios;
 mod sim;
 mod theme;
 
@@ -16,6 +18,7 @@ use theme::{bold, medium, Level, INK, SECONDARY};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Layers,
     Now,
     Line,
     Equipment,
@@ -23,33 +26,37 @@ enum Page {
     Replay,
 }
 
-struct QGuard {
+struct QuantumGuard {
     sim: Sim,
     last_tick: Instant,
     last_frame: Instant,
     page: Page,
+    layers: pages::layers::State,
     now: pages::overview::State,
     line: pages::production::State,
     equipment: pages::equipment::State,
     testing: pages::testing::State,
     replay: pages::simulation::State,
     analyst: ai::Analyst,
+    chat: chat::Chat,
     ai_ready: bool,
 }
 
-impl QGuard {
+impl QuantumGuard {
     fn new() -> Self {
         Self {
             sim: Sim::new(),
             last_tick: Instant::now(),
             last_frame: Instant::now(),
-            page: Page::Now,
+            page: Page::Layers,
+            layers: Default::default(),
             now: Default::default(),
             line: Default::default(),
             equipment: Default::default(),
             testing: Default::default(),
             replay: Default::default(),
             analyst: Default::default(),
+            chat: Default::default(),
             ai_ready: llm::LlmConfig::from_env().is_ok(),
         }
     }
@@ -73,15 +80,15 @@ impl QGuard {
         let resp = egui::Frame::new()
             .fill(fill)
             .corner_radius(8)
-            .inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 10 })
+            .inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 8 })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let family = if selected { bold() } else { medium() };
-                    ui.label(RichText::new(name).family(family).size(21.0).color(if selected { INK } else { SECONDARY }));
+                    ui.label(RichText::new(name).family(family).size(18.0).color(if selected { INK } else { SECONDARY }));
                     if count > 0 {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(count.to_string()).family(bold()).size(19.0).color(level.color()));
+                            ui.label(RichText::new(count.to_string()).family(bold()).size(17.0).color(level.color()));
                         });
                     }
                 });
@@ -90,11 +97,12 @@ impl QGuard {
         let resp = ui.interact(resp.rect, ui.scope_id().with(("nav", name)), egui::Sense::click());
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.page = page;
+            if ui.ctx().content_rect().width() < 1040.0 { self.chat.open=false; }
         }
     }
 }
 
-impl eframe::App for QGuard {
+impl eframe::App for QuantumGuard {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.tick();
         ui.ctx().request_repaint_after(Duration::from_millis(250));
@@ -107,6 +115,12 @@ impl eframe::App for QGuard {
             self.analyst.start(&self.sim, ui.ctx());
         }
         self.analyst.poll();
+        self.chat.poll();
+        // ⌘K opens or closes the assistant.
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.chat.open = !self.chat.open;
+        }
+        let width = ui.available_width();
 
         // Counts for the sidebar.
         let problems = findings::detect(&self.sim).iter().filter(|f| !f.watch && f.level >= Level::Warning).count();
@@ -127,20 +141,27 @@ impl eframe::App for QGuard {
         let replay_alerts = self.replay.replay.as_ref().map_or(0, |r| r.alerts.len());
 
         egui::Panel::left("nav")
-            .exact_size(250.0)
+            .exact_size(if width < 1100.0 { 184.0 } else { 204.0 })
             .resizable(false)
-            .frame(egui::Frame::new().fill(theme::SIDEBAR).inner_margin(Margin { left: 16, right: 16, top: 28, bottom: 20 }))
+            .frame(egui::Frame::new().fill(theme::SIDEBAR).inner_margin(Margin { left: 12, right: 12, top: 14, bottom: 12 }))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add_space(14.0);
-                    ui.label(RichText::new("QGuard").family(bold()).size(30.0).color(INK));
+                    ui.add_space(12.0);
+                    ui.add(egui::Label::new(RichText::new("QuantumGuard").family(bold()).size(19.0).color(INK)).truncate());
                 });
-                ui.add_space(28.0);
-                self.nav(ui, Page::Now, "Now", problems, Level::Critical);
-                self.nav(ui, Page::Line, "Line", line_issues, Level::Warning);
+                ui.label(theme::secondary("   Simulated plant"));
+                ui.add_space(10.0);
+                self.nav(ui, Page::Layers, "Layers", 0, Level::Neutral);
+                self.nav(ui, Page::Now, "Alerts", problems, Level::Critical);
+                self.nav(ui, Page::Line, "Production", line_issues, Level::Warning);
                 self.nav(ui, Page::Equipment, "Equipment", equipment_issues, Level::Warning);
                 self.nav(ui, Page::Testing, "Testing", in_test, Level::Neutral);
                 self.nav(ui, Page::Replay, "Replay", replay_alerts, Level::Warning);
+                ui.add_space(16.0);
+                let ask = if self.chat.open { "Close AI" } else { "Ask AI  ⌘K" };
+                if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(RichText::new(ask).family(medium()))).clicked() {
+                    self.chat.open = !self.chat.open;
+                }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.horizontal(|ui| {
@@ -149,19 +170,48 @@ impl eframe::App for QGuard {
                             if !self.ai_ready {
                                 ui.label(RichText::new("AI not set up").color(theme::WARNING));
                             }
-                            ui.label(RichText::new(chrono::Local::now().format("%H:%M").to_string()).family(bold()).size(26.0).color(INK));
-                            ui.label(RichText::new(chrono::Local::now().format("%A %d %B").to_string()).color(SECONDARY));
+                            ui.label(RichText::new(chrono::Local::now().format("%H:%M").to_string()).family(bold()).size(22.0).color(INK));
+                            ui.label(RichText::new(chrono::Local::now().format("%a %d %b").to_string()).color(SECONDARY));
                         });
                     });
                 });
             });
 
+        if self.chat.open && width < 1040.0 {
+            egui::CentralPanel::default().show(ui,|ui|{
+                if let Some(q)=ask_panel(ui,&mut self.chat) {
+                    let snap=chat::snapshot(&self.sim,self.analyst.current.as_ref(),self.replay.replay.as_ref());
+                    self.chat.ask(q,snap,ui.ctx());
+                }
+            });
+            return;
+        }
+        if self.chat.open {
+            let snap_sim = &self.sim;
+            let analysis = self.analyst.current.as_ref();
+            let replay = self.replay.replay.as_ref();
+            egui::Panel::right("ask")
+                .default_size(if width < 1100.0 { 300.0 } else { 360.0 })
+                .size_range(300.0..=(width-720.0).min(520.0))
+                .resizable(true)
+                .frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(Margin::same(18)))
+                .show(ui, |ui| {
+                    if let Some(q) = ask_panel(ui, &mut self.chat) {
+                        let snap = chat::snapshot(snap_sim, analysis, replay);
+                        self.chat.ask(q, snap, ui.ctx());
+                    }
+                });
+        }
+
+        // Tighter margins when the window is small.
+        let pad = if ui.available_width() < 870.0 { 16 } else { 28 };
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin { left: 44, right: 44, top: 36, bottom: 24 }))
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin { left: pad, right: pad, top: 26, bottom: 18 }))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    ui.set_max_width(1280.0);
+                egui::ScrollArea::vertical().id_salt(self.page as u8).auto_shrink(false).show(ui, |ui| {
+                    ui.set_width(ui.available_width().min(1280.0));
                     match self.page {
+                        Page::Layers => pages::layers::show(ui, &self.sim, &mut self.layers),
                         Page::Now => {
                             if let pages::overview::Action::Analyse = pages::overview::show(ui, &self.sim, &self.analyst, &mut self.now) {
                                 self.analyst.start(&self.sim, ui.ctx());
@@ -181,19 +231,81 @@ fn main() -> eframe::Result {
     let _ = dotenvy::dotenv();
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("QGuard")
-        .with_inner_size([1440.0, 920.0])
-        .with_min_inner_size([1180.0, 760.0]);
+        .with_title("QuantumGuard")
+        .with_inner_size([1200.0, 780.0])
+        .with_min_inner_size([760.0, 520.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(icon);
     }
 
     eframe::run_native(
-        "QGuard",
+        "QuantumGuard",
         eframe::NativeOptions { viewport, ..Default::default() },
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(QGuard::new()))
+            Ok(Box::new(QuantumGuard::new()))
         }),
     )
+}
+
+/// The assistant panel. Returns a question when one is sent.
+fn ask_panel(ui: &mut egui::Ui, chat: &mut chat::Chat) -> Option<String> {
+    let mut send = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Ask AI").family(bold()).size(22.0).color(INK));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !chat.turns.is_empty() && ui.small_button("Clear").clicked() {
+                chat.turns.clear();
+            }
+        });
+    });
+    ui.label(RichText::new("Answers use what QuantumGuard sees right now.").color(SECONDARY));
+    ui.add_space(10.0);
+
+    // Input pinned to the bottom, conversation above it.
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+        ui.horizontal(|ui| {
+            let busy = chat.busy();
+            let box_w = ui.available_width() - 90.0;
+            let edit = ui.add_sized(
+                [box_w.max(120.0), 34.0],
+                egui::TextEdit::singleline(&mut chat.input).hint_text("What's going on with bench 2?"),
+            );
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.add_enabled(!busy, egui::Button::new("Send")).clicked() || enter) && !busy {
+                send = Some(std::mem::take(&mut chat.input));
+                edit.request_focus();
+            }
+        });
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+            if chat.turns.is_empty() {
+                ui.label(RichText::new("Try asking").color(SECONDARY));
+                for q in chat::STARTERS {
+                    if ui.add(egui::Button::new(q).wrap()).clicked() && !chat.busy() {
+                        send = Some(q.to_string());
+                    }
+                }
+            }
+            for t in &chat.turns {
+                ui.add_space(6.0);
+                if t.from_user {
+                    ui.add(egui::Label::new(RichText::new(&t.text).family(medium()).color(INK)).wrap());
+                } else {
+                    egui::Frame::new().fill(theme::BG).corner_radius(8).inner_margin(12).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(&t.text).color(INK)).wrap());
+                    });
+                }
+            }
+            if chat.busy() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Looking at the line…").color(SECONDARY));
+                });
+            }
+        });
+    });
+    send
 }

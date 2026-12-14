@@ -1,7 +1,7 @@
 //! Equipment: the test-bench diagram, what needs attention, and the selected
 //! machine's readings.
 
-use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui};
 use egui_plot::{Axis, HoverPosition, Line, Plot, PlotPoints, Span};
 
 use crate::sim::{Machine, MachineState, Metric, Sim, Verdict, GRID_COLS, QUBITS};
@@ -37,10 +37,11 @@ fn state_word(s: MachineState) -> &'static str {
 }
 
 pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
-    theme::title(ui, "Equipment");
+    theme::title(ui, "Equipment health");
+    ui.collapsing("Test bench diagram", |ui| {
 
     // ---- Test bench diagram.
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for b in [1u8, 2] {
             let group = format!("Test bench {b}");
             let bad = sim
@@ -51,6 +52,7 @@ pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
             let text = if bad == 0 { group.clone() } else { format!("{group} · {bad} need attention") };
             if ui.add(egui::Button::selectable(state.bench == b, RichText::new(text).family(medium()))).clicked() {
                 state.bench = b;
+                state.selected = format!("DR-0{b}");
             }
         }
     });
@@ -61,31 +63,24 @@ pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
             state.selected = id;
         }
     });
-    ui.add_space(28.0);
-
-    // ---- Lists on the left, selected machine on the right.
-    let gap = 32.0;
-    let left = ((ui.available_width() - gap) * 0.42).floor();
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(egui::vec2(left, 0.0), Layout::top_down(Align::Min), |ui| lists(ui, sim, state));
-        ui.add_space(gap);
-        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0), Layout::top_down(Align::Min), |ui| {
-            if let Some(m) = find(sim, &state.selected) {
-                detail(ui, m, sim.t);
-            }
-        });
     });
-    ui.ctx().request_repaint();
+    ui.add_space(12.0);
+
+    // ---- Lists and the selected machine: side by side, or stacked when narrow.
+    let shown = state.selected.clone();
+    theme::split(ui, 0.42, |ui| lists(ui, sim, state), |ui| {
+        if let Some(m) = find(sim, &shown) {
+            detail(ui, m, sim.t);
+        }
+    });
+
 }
 
 fn machine_row(ui: &mut Ui, m: &Machine, selected: bool) -> bool {
     let st = m.state();
     let level = if st == MachineState::Running { Level::Good } else { st.level() };
     theme::row(ui, level, selected, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(m.name).family(medium()).size(19.0));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| theme::word(ui, level, state_word(st)));
-        });
+        theme::row_head(ui, m.name, 17.0, level, state_word(st));
         let h = m.headline();
         let reading = if st == MachineState::Maintenance { "Planned maintenance".to_string() } else { format!("{} {}", h.label, h.fmt(h.value)) };
         ui.label(secondary(format!("{} · {reading}", m.id)));
@@ -124,25 +119,18 @@ fn lists(ui: &mut Ui, sim: &Sim, state: &mut State) {
 
 /// The selected machine: each reading as a big value with its last ten minutes.
 pub fn detail(ui: &mut Ui, m: &Machine, now: f64) {
-    ui.horizontal(|ui| {
-        theme::section(ui, m.name);
-        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            let st = m.state();
-            theme::word(ui, if st == MachineState::Running { Level::Good } else { st.level() }, state_word(st));
-        });
-    });
-    ui.label(secondary(format!("{} · {} · {} {} today", m.id, m.area, m.output_today, m.output_label)));
+    let st = m.state();
+    theme::row_head(ui, m.name, 20.0, if st == MachineState::Running { Level::Good } else { st.level() }, state_word(st));
+    ui.label(secondary(format!("{} · {} · {} {}", m.id, m.area, m.output_today, m.output_label)));
     ui.add_space(12.0);
     for (i, x) in m.metrics.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(x.label).size(17.0).color(SECONDARY));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(secondary(format!("normal {} to {}", x.fmt(x.lo), x.fmt(x.hi))));
-            });
-        });
+        ui.add(egui::Label::new(RichText::new(x.label).size(15.0).color(SECONDARY)).wrap());
         let color = if x.level() == Level::Good { INK } else { x.level().color() };
-        ui.label(RichText::new(x.fmt(x.value)).family(bold()).size(30.0).color(color));
-        chart(ui, m.id, i, x, now);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(x.fmt(x.value)).family(bold()).size(24.0).color(color));
+            ui.label(secondary(format!("normal {} to {}", x.fmt(x.lo), x.fmt(x.hi))));
+        });
+        ui.push_id((m.id, i), |ui| { ui.collapsing("10-minute trend", |ui| chart(ui, m.id, i, x, now)); });
         ui.add_space(12.0);
     }
 }
@@ -152,7 +140,7 @@ fn chart(ui: &mut Ui, machine: &str, idx: usize, x: &Metric, now: f64) {
     let color = if x.level() == Level::Good { ACCENT } else { x.level().color() };
     let (unit, d) = (x.unit, x.decimals);
     Plot::new(format!("eq-{machine}-{idx}"))
-        .height(110.0)
+        .height(96.0)
         .allow_drag(false)
         .allow_zoom(false)
         .allow_scroll(false)
@@ -185,12 +173,12 @@ fn tone(m: Option<&Machine>) -> Color32 {
     }
 }
 
-/// Name above, value below, value coloured only when out of range.
-fn reading(p: &egui::Painter, pos: Pos2, align: Align2, name: &str, m: Option<&Metric>) {
-    let r = p.text(pos, align, name, FontId::proportional(15.0), SECONDARY);
+/// Name above, value below, value coloured only when out of range. `k` scales the type.
+fn reading(p: &egui::Painter, pos: Pos2, align: Align2, name: &str, m: Option<&Metric>, k: f32) {
+    let r = p.text(pos, align, name, FontId::proportional((14.0 * k).max(10.5)), SECONDARY);
     if let Some(m) = m {
         let c = if m.level() == Level::Good { INK } else { m.level().color() };
-        p.text(Pos2::new(pos.x, r.bottom() + 2.0), align, m.fmt(m.value), FontId::new(20.0, bold()), c);
+        p.text(Pos2::new(pos.x, r.bottom() + 2.0 * k), align, m.fmt(m.value), FontId::new((19.0 * k).max(12.0), bold()), c);
     }
 }
 
@@ -204,10 +192,13 @@ fn diagram(ui: &mut Ui, sim: &Sim, state: &State) -> Option<String> {
     let id = |p: &str| if p == "QPU-B" { format!("QPU-B{b}") } else { format!("{p}-0{b}") };
     let (dr, cmp, ctl, amp, qpu) = (find(sim, &id("DR")), find(sim, &id("CMP")), find(sim, &id("CTL")), find(sim, &id("AMP")), find(sim, &id("QPU-B")));
 
+    // Drawn on a 1000 × 470 canvas scaled to the space available.
     let w = ui.available_width().min(1100.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 470.0), Sense::hover());
+    let k = w / 1000.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 470.0 * k), Sense::hover());
     let p = ui.painter_at(rect);
-    let at = |fx: f32, y: f32| Pos2::new(rect.left() + fx * w, rect.top() + y);
+    let at = |fx: f32, y: f32| Pos2::new(rect.left() + fx * w, rect.top() + y * k);
+    let font = |size: f32, family: egui::FontFamily| FontId::new((size * k).max(10.5), family);
     let t = ui.input(|i| i.time) as f32;
     let mut hits: Vec<(Rect, String)> = Vec::new();
 
@@ -226,14 +217,14 @@ fn diagram(ui: &mut Ui, sim: &Sim, state: &State) -> Option<String> {
         let bad = m.is_some_and(|m| m.level() != Level::Good);
         p.rect_filled(Rect::from_min_max(at(0.35, y - 4.0), at(0.61, y + 4.0)), 2, if bad { m.unwrap().level().color() } else { COPPER });
         if m.is_some() {
-            reading(&p, at(0.31, y - 20.0), Align2::RIGHT_TOP, name, m);
+            reading(&p, at(0.31, y - 20.0), Align2::RIGHT_TOP, name, m, k);
         } else {
-            p.text(at(0.31, y - 9.0), Align2::RIGHT_TOP, name, FontId::proportional(15.0), SECONDARY);
+            p.text(at(0.31, y - 9.0), Align2::RIGHT_TOP, name, font(14.0, egui::FontFamily::Proportional), SECONDARY);
         }
     }
 
     // QPU chip under the mixing chamber.
-    let chip = Rect::from_center_size(at(0.48, 360.0), egui::vec2(120.0, 76.0));
+    let chip = Rect::from_center_size(at(0.48, 360.0), egui::vec2(120.0, 76.0) * k);
     p.rect_filled(chip, 6, SURFACE);
     p.rect_stroke(chip, 6, Stroke::new(2.0, if tone(qpu) == PIPE { INK } else { tone(qpu) }), egui::StrokeKind::Inside);
     hits.push((chip, id("QPU-B")));
@@ -243,48 +234,48 @@ fn diagram(ui: &mut Ui, sim: &Sim, state: &State) -> Option<String> {
     for i in 0..QUBITS {
         let (r, c) = (i / GRID_COLS, i % GRID_COLS);
         let centre = Pos2::new(
-            chip.left() + 16.0 + c as f32 * ((chip.width() - 32.0) / (GRID_COLS - 1) as f32),
-            chip.top() + 15.0 + r as f32 * ((chip.height() - 30.0) / (rows - 1) as f32),
+            chip.left() + 16.0 * k + c as f32 * ((chip.width() - 32.0 * k) / (GRID_COLS - 1) as f32),
+            chip.top() + 15.0 * k + r as f32 * ((chip.height() - 30.0 * k) / (rows - 1) as f32),
         );
         let (dead, t1_us) = match in_test {
             Some(q) if q.done(3) => (!q.qubits[i].working, q.qubits[i].t1_us),
             _ => (false, t1.map(|m| m.value).unwrap_or(100.0)),
         };
         if dead {
-            p.text(centre, Align2::CENTER_CENTER, "✕", FontId::proportional(12.0), theme::CRITICAL);
+            p.text(centre, Align2::CENTER_CENTER, "✕", font(12.0, egui::FontFamily::Proportional), theme::CRITICAL);
         } else {
-            p.circle_filled(centre, 5.0, theme::ramp(((t1_us - 40.0) / 110.0) as f32));
+            p.circle_filled(centre, 5.0 * k, theme::ramp(((t1_us - 40.0) / 110.0) as f32));
         }
     }
-    reading(&p, at(0.31, 340.0), Align2::RIGHT_TOP, "Qubit T1", t1);
+    reading(&p, at(0.31, 340.0), Align2::RIGHT_TOP, "Qubit T1", t1, k);
 
     // Compressor feeding the pulse tube.
     let comp = Rect::from_min_max(at(0.02, 40.0), at(0.20, 150.0));
     p.rect_filled(comp, 10, SURFACE);
     p.rect_stroke(comp, 10, Stroke::new(2.0, tone(cmp)), egui::StrokeKind::Inside);
     hits.push((comp, id("CMP")));
-    p.text(comp.left_top() + egui::vec2(14.0, 12.0), Align2::LEFT_TOP, "Compressor", FontId::new(18.0, medium()), INK);
-    reading(&p, comp.left_top() + egui::vec2(14.0, 42.0), Align2::LEFT_TOP, "Cooling water", get(cmp, "Cooling water out"));
+    p.text(comp.left_top() + egui::vec2(14.0, 12.0) * k, Align2::LEFT_TOP, "Compressor", font(17.0, medium()), INK);
+    reading(&p, comp.left_top() + egui::vec2(14.0, 42.0) * k, Align2::LEFT_TOP, "Cooling water", get(cmp, "Cooling water out"), k);
     let gas = if tone(cmp) == PIPE { GAS } else { tone(cmp) };
     flow(&p, &[at(0.20, 70.0), at(0.265, 70.0), at(0.265, 12.0), at(0.38, 12.0), at(0.38, 20.0)], gas, -t * 24.0);
     flow(&p, &[at(0.39, 20.0), at(0.39, 6.0), at(0.255, 6.0), at(0.255, 120.0), at(0.20, 120.0)], gas, -t * 24.0);
-    p.line_segment([at(0.385, 20.0), at(0.385, 130.0)], Stroke::new(6.0, Color32::from_rgb(0xA9, 0xB1, 0xBC)));
+    p.line_segment([at(0.385, 20.0), at(0.385, 130.0)], Stroke::new(6.0 * k, Color32::from_rgb(0xA9, 0xB1, 0xBC)));
 
     // Control electronics and the drive line down to the chip.
     let rack = Rect::from_min_max(at(0.79, 40.0), at(0.98, 150.0));
     p.rect_filled(rack, 10, SURFACE);
     p.rect_stroke(rack, 10, Stroke::new(2.0, tone(ctl)), egui::StrokeKind::Inside);
     hits.push((rack, id("CTL")));
-    p.text(rack.left_top() + egui::vec2(14.0, 12.0), Align2::LEFT_TOP, "Control", FontId::new(18.0, medium()), INK);
-    reading(&p, rack.left_top() + egui::vec2(14.0, 42.0), Align2::LEFT_TOP, "Decode latency", get(ctl, "QEC decode latency"));
+    p.text(rack.left_top() + egui::vec2(14.0, 12.0) * k, Align2::LEFT_TOP, "Control", font(17.0, medium()), INK);
+    reading(&p, rack.left_top() + egui::vec2(14.0, 42.0) * k, Align2::LEFT_TOP, "Decode latency", get(ctl, "QEC decode latency"), k);
     p.add(Shape::line(
-        vec![at(0.79, 70.0), at(0.56, 70.0), at(0.56, chip.top() - 12.0), Pos2::new(chip.right() - 20.0, chip.top() - 12.0), Pos2::new(chip.right() - 20.0, chip.top())],
+        vec![at(0.79, 70.0), at(0.56, 70.0), Pos2::new(at(0.56, 0.0).x, chip.top() - 12.0 * k), Pos2::new(chip.right() - 20.0 * k, chip.top() - 12.0 * k), Pos2::new(chip.right() - 20.0 * k, chip.top())],
         Stroke::new(2.0, tone(ctl)),
     ));
 
     // Readout line back up through the amplifiers.
     let a_tone = tone(amp);
-    p.add(Shape::line(vec![Pos2::new(chip.right(), chip.center().y), at(0.60, chip.center().y), at(0.60, 120.0), at(0.79, 120.0)], Stroke::new(2.0, a_tone)));
+    p.add(Shape::line(vec![Pos2::new(chip.right(), chip.center().y), Pos2::new(at(0.60, 0.0).x, chip.center().y), at(0.60, 120.0), at(0.79, 120.0)], Stroke::new(2.0, a_tone)));
     for (y, label, metric) in [(250.0, "TWPA gain", "TWPA gain"), (150.0, "HEMT gain", "HEMT gain")] {
         let m = get(amp, metric);
         let fill = match m.map(Metric::level) {
@@ -292,10 +283,10 @@ fn diagram(ui: &mut Ui, sim: &Sim, state: &State) -> Option<String> {
             Some(l) => l.color(),
         };
         let tip = at(0.60, y);
-        let tri = vec![tip, Pos2::new(tip.x + 12.0, tip.y + 22.0), Pos2::new(tip.x - 12.0, tip.y + 22.0)];
+        let tri = vec![tip, Pos2::new(tip.x + 12.0 * k, tip.y + 22.0 * k), Pos2::new(tip.x - 12.0 * k, tip.y + 22.0 * k)];
         p.add(Shape::convex_polygon(tri, fill, Stroke::NONE));
-        hits.push((Rect::from_min_max(Pos2::new(tip.x - 16.0, tip.y - 4.0), Pos2::new(tip.x + 16.0, tip.y + 26.0)), id("AMP")));
-        reading(&p, at(0.65, y - 4.0), Align2::LEFT_TOP, label, m);
+        hits.push((Rect::from_min_max(Pos2::new(tip.x - 16.0 * k, tip.y - 4.0 * k), Pos2::new(tip.x + 16.0 * k, tip.y + 26.0 * k)), id("AMP")));
+        reading(&p, at(0.65, y - 4.0), Align2::LEFT_TOP, label, m, k);
     }
 
     // Hover and click.

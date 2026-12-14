@@ -1,4 +1,4 @@
-//! Replay real-world datasets through QGuard's detection and AI alerts.
+//! Replay real-world datasets through QuantumGuard's detection and AI alerts.
 //!
 //! A dataset is loaded from Hugging Face (datasets-server API), a CSV link, a CSV
 //! inside a zip, or a local file. Rows are played back in order. Each watched
@@ -23,6 +23,7 @@ use crate::theme::Level;
 
 #[derive(Clone, Debug)]
 pub enum Source {
+    Demo(crate::scenarios::Scenario),
     HuggingFace { dataset: String, config: String, split: String, filter: Option<String> },
     /// http(s) link or local path to a CSV, or to a zip holding the CSV.
     File { location: String, zip_member: Option<String> },
@@ -31,6 +32,7 @@ pub enum Source {
 impl Source {
     pub fn describe(&self) -> String {
         match self {
+            Source::Demo(_) => "Synthetic training scenario".into(),
             Source::HuggingFace { dataset, split, filter, .. } => match filter {
                 Some(f) => format!("huggingface.co/datasets/{dataset} ({split}, where {f})"),
                 None => format!("huggingface.co/datasets/{dataset} ({split})"),
@@ -285,7 +287,7 @@ pub fn presets() -> Vec<Setup> {
             expect: "Processor change".into(),
             about: "Real calibration averages recorded with 170 test circuits (sahilfarib/quantum-noise-transfer): \
                     mean T1, T2, readout error and two-qubit (CX) error. The first 85 circuits ran on ibm_fez and \
-                    the rest on ibm_marrakesh, so the readings jump when the processor changes: a check that QGuard \
+                    the rest on ibm_marrakesh, so the readings jump when the processor changes: a check that QuantumGuard \
                     notices a different machine behaving differently."
                 .into(),
             source: Source::HuggingFace {
@@ -397,7 +399,7 @@ fn number(s: &str) -> f64 {
 fn http() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(300))
-        .user_agent("QGuard/0.1 (dataset replay)")
+        .user_agent("QuantumGuard/0.1 (dataset replay)")
         .build()
         .map_err(|e| e.to_string())
 }
@@ -593,6 +595,7 @@ fn load_file(location: &str, zip_member: Option<&str>, p: &Progress) -> Result<T
 
 pub fn load(setup: &Setup, p: &Progress) -> Result<Dataset, String> {
     let mut table = match &setup.source {
+        Source::Demo(case) => return Ok(case.data()),
         Source::HuggingFace { dataset, config, split, filter } => load_hf(
             dataset,
             config,
@@ -935,6 +938,7 @@ impl Replay {
 
     fn finish_alert(&mut self, id: usize, state: AiState) {
         let title = self.setup.title.clone();
+        if matches!(self.setup.source, Source::Demo(_)) { self.alerts[id].ai = state; return; }
         let a = &mut self.alerts[id];
         a.ai = state;
         if a.notified {
@@ -942,9 +946,9 @@ impl Replay {
         }
         a.notified = true;
         match &a.ai {
-            AiState::Done { title: t, summary, .. } => notify(&format!("QGuard: {t}"), &title, summary),
+            AiState::Done { title: t, summary, .. } => notify(&format!("QuantumGuard: {t}"), &title, summary),
             // Without the AI, still alert with the rule's own words.
-            _ => notify("QGuard alert", &title, &a.trigger),
+            _ => notify("QuantumGuard alert", &title, &a.trigger),
         }
     }
 
@@ -966,7 +970,7 @@ impl Replay {
                 })
             })
             .collect();
-        let earlier: Vec<_> = self.alerts[..id].iter().map(|e| format!("row {}: {}", e.row, e.trigger)).collect();
+        let earlier: Vec<_> = self.alerts[..id].iter().map(|e| format!("row {}: {}", e.row + 1, e.trigger)).collect();
         let snapshot = json!({
             "dataset": self.setup.title,
             "component": self.setup.component,
@@ -980,8 +984,8 @@ impl Replay {
             "earlier_alerts_this_run": earlier,
         });
         let system = format!(
-            r#"You write real-time alerts for QGuard, which monitors quantum-computer hardware and production equipment.
-A recorded real-world dataset is being replayed and a rule has just fired. Write the alert a technician sees.
+            r#"You write real-time alerts for QuantumGuard, which monitors quantum-computer hardware and production equipment.
+A dataset is being replayed. Identify synthetic events as simulations. Use the source field to distinguish demo data from recordings. A monitoring rule was evaluated and a rule has just fired. Write the alert a technician sees.
 Use only the facts given. Do not invent readings, causes or events. Say plainly when the cause cannot be told from the data.
 Name the likely failure mode from this knowledge base when the evidence fits:
 {FAILURE_MODES}
@@ -1087,7 +1091,7 @@ mod tests {
         match parse_alert(&reply).expect("parse") {
             AiState::Done { title, summary, actions } => {
                 println!("TITLE: {title}\nSUMMARY: {summary}\nSTEPS: {actions:?}");
-                notify(&format!("QGuard: {title}"), "MetroPT-3 test", &summary);
+                notify(&format!("QuantumGuard: {title}"), "MetroPT-3 test", &summary);
             }
             _ => unreachable!(),
         }

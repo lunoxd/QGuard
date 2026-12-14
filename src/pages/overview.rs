@@ -18,8 +18,8 @@ pub struct State {
 pub fn show(ui: &mut Ui, sim: &Sim, analyst: &Analyst, state: &mut State) -> Action {
     let mut action = Action::None;
 
-    ui.horizontal(|ui| {
-        theme::title(ui, "Now");
+    ui.horizontal_wrapped(|ui| {
+        theme::title(ui, "Plant alerts");
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             if analyst.busy() {
                 ui.spinner();
@@ -37,14 +37,12 @@ pub fn show(ui: &mut Ui, sim: &Sim, analyst: &Analyst, state: &mut State) -> Act
     let problems_now = found.iter().filter(|f| !f.watch && f.level >= Level::Warning).count();
     let warnings_now = found.iter().filter(|f| f.watch).count();
     let p = &sim.production;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 64.0;
-        let c = if problems_now > 0 { theme::CRITICAL } else { theme::GOOD };
-        theme::figure(ui, &problems_now.to_string(), "problems", c);
-        theme::figure(ui, &warnings_now.to_string(), "early warnings", if warnings_now > 0 { theme::WARNING } else { INK });
-        theme::figure(ui, &format!("{}/{}", p.passed, p.target), "QPUs passed today", INK);
-    });
-    ui.add_space(28.0);
+    theme::figures(ui, &[
+        (problems_now.to_string(), "problems", if problems_now > 0 { theme::CRITICAL } else { theme::GOOD }),
+        (warnings_now.to_string(), "early warnings", if warnings_now > 0 { theme::WARNING } else { INK }),
+        (format!("{}/{}", p.passed, p.target), "QPUs passed today", INK),
+    ]);
+    ui.add_space(22.0);
 
     let Some(analysis) = &analyst.current else {
         ui.horizontal(|ui| {
@@ -54,11 +52,11 @@ pub fn show(ui: &mut Ui, sim: &Sim, analyst: &Analyst, state: &mut State) -> Act
         return action;
     };
     if let Source::Rules { reason } = &analysis.source {
-        ui.label(secondary(format!("AI unavailable ({reason}). Showing basic checks.")));
+        ui.collapsing("Using local checks · AI unavailable", |ui| {ui.label(secondary(reason));});
         ui.add_space(8.0);
     }
     if findings::problem_set(&found) != analysis.problem_set && !analyst.busy() {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Something changed since the last check.").family(medium()));
             if ui.link("Check again").clicked() {
                 action = Action::Analyse;
@@ -91,18 +89,14 @@ pub fn show(ui: &mut Ui, sim: &Sim, analyst: &Analyst, state: &mut State) -> Act
 fn problem_row(ui: &mut Ui, sim: &Sim, c: &Card, state: &mut State) {
     let open = state.open.as_deref() == Some(c.title.as_str());
     let resp = theme::row(ui, c.level, open, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&c.title).family(medium()).size(21.0));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let w = match c.level {
-                    Level::Critical => "Critical",
-                    Level::Serious => "Serious",
-                    _ if c.kind == CardKind::Watch => "Watch",
-                    _ => "Warning",
-                };
-                theme::word(ui, c.level, w);
-            });
-        });
+        let w = match c.level {
+            Level::Critical => "Critical",
+            Level::Serious => "Serious",
+            _ if c.kind == CardKind::Watch => "Watch",
+            _ => "Warning",
+        };
+        theme::row_head(ui, &c.title, 19.0, c.level, w);
+        if open {
         if let Some(step) = c.actions.first() {
             ui.label(step);
         } else if !c.explanation.is_empty() {
@@ -111,7 +105,6 @@ fn problem_row(ui: &mut Ui, sim: &Sim, c: &Card, state: &mut State) {
         if !c.owner.is_empty() {
             ui.label(secondary(&c.owner));
         }
-        if open {
             ui.add_space(10.0);
             if !c.explanation.is_empty() && !c.actions.is_empty() {
                 ui.label(&c.explanation);
@@ -121,10 +114,16 @@ fn problem_row(ui: &mut Ui, sim: &Sim, c: &Card, state: &mut State) {
             }
             if !c.metrics.is_empty() {
                 ui.add_space(8.0);
-                ui.horizontal_top(|ui| {
-                    let w = ((ui.available_width() - 24.0 * (c.metrics.len() - 1) as f32) / c.metrics.len() as f32).min(360.0);
+                // Charts sit side by side, wrapping onto new lines when narrow.
+                let n = c.metrics.len() as f32;
+                let w = ((ui.available_width() - 24.0 * (n - 1.0)) / n).clamp(200.0, 340.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 24.0;
                     for r in &c.metrics {
-                        ui.allocate_ui_with_layout(egui::vec2(w, 0.0), Layout::top_down(Align::Min), |ui| mini_chart(ui, sim, r));
+                        ui.allocate_ui_with_layout(egui::vec2(w, 0.0), Layout::top_down(Align::Min), |ui| {
+                            ui.set_width(w);
+                            mini_chart(ui, sim, r)
+                        });
                     }
                 });
             }
@@ -139,7 +138,7 @@ fn mini_chart(ui: &mut Ui, sim: &Sim, r: &str) {
     let Some((mid, label)) = r.split_once('/') else { return };
     let Some(m) = sim.machines.iter().find(|m| m.id == mid).and_then(|m| m.metric(label)) else { return };
     ui.label(secondary(format!("{mid} {label}")));
-    ui.label(RichText::new(m.fmt(m.value)).family(medium()).size(22.0).color(m.level().color()));
+    ui.label(RichText::new(m.fmt(m.value)).family(medium()).size(20.0).color(m.level().color()));
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::hover());
     sparkline(&ui.painter_at(rect), rect, m);
 }
