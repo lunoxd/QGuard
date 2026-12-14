@@ -1298,3 +1298,57 @@ mod demo_checks {
         assert!(!r.notice_visible(50.));
     }
 }
+
+#[cfg(test)]
+mod export {
+    use super::*;
+
+    /// Writes every dataset, as the app replays it, to `datasets/` in the project root:
+    /// `cargo test export_datasets -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn export_datasets() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("datasets");
+        std::fs::create_dir_all(&dir).unwrap();
+        let setups: Vec<Setup> = crate::scenarios::ALL.into_iter().map(|s| s.setup()).chain(presets()).collect();
+        let mut index = String::from(
+            "# QuantumGuard datasets\n\nEach CSV holds exactly the rows and columns QuantumGuard replays for that scenario \
+             (numeric values as the app reads them). Regenerate with `cargo test export_datasets -- --ignored`.\n\n\
+             | File | Scenario | Area | Rows | Source |\n|---|---|---|---|---|\n",
+        );
+        for (n, setup) in setups.iter().enumerate() {
+            let p: Progress = Arc::new(Mutex::new(String::new()));
+            let slug: String = setup
+                .title
+                .to_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+                .split('-')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("-");
+            let kind = if matches!(setup.source, Source::Demo(_)) { "synthetic" } else { "real" };
+            let file = format!("{:02}-{kind}-{slug}.csv", n + 1);
+            match load(setup, &p) {
+                Ok(data) => {
+                    let mut w = csv::Writer::from_path(dir.join(&file)).unwrap();
+                    w.write_record(data.columns.iter().map(|c| c.name.as_str())).unwrap();
+                    for row in 0..data.rows {
+                        w.write_record(data.columns.iter().map(|c| {
+                            let v = c.values[row];
+                            if v.is_finite() { format!("{v}") } else { String::new() }
+                        }))
+                        .unwrap();
+                    }
+                    w.flush().unwrap();
+                    let source = setup.source.describe().replace('|', "/").replace('\n', " ");
+                    index.push_str(&format!("| `{file}` | {} | {} | {} | {source} |\n", setup.title, setup.component, data.rows));
+                    println!("OK  {file} ({} rows)", data.rows);
+                }
+                Err(e) => println!("ERR {} {e}", setup.title),
+            }
+        }
+        std::fs::write(dir.join("README.md"), index).unwrap();
+    }
+}

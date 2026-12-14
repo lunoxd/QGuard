@@ -307,6 +307,10 @@ impl QuantumGuard {
 
 fn main() -> eframe::Result {
     let _ = dotenvy::dotenv();
+    // Launched from Finder the working folder is "/", so also read the per-user settings file.
+    if let Some(home) = std::env::var_os("HOME") {
+        let _ = dotenvy::from_path(std::path::Path::new(&home).join("Library/Application Support/QuantumGuard/.env"));
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("QuantumGuard")
