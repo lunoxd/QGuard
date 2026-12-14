@@ -136,6 +136,7 @@ pub fn snapshot(sim: &Sim, analysis: Option<&Analysis>, replay: Option<&Replay>)
             json!({
                 "severity": format!("{:?}", f.level).to_lowercase(),
                 "early_warning": f.watch,
+                "layer": crate::pages::layers::label(&f),
                 "fact": f.text,
             })
         })
@@ -206,14 +207,14 @@ pub fn snapshot(sim: &Sim, analysis: Option<&Analysis>, replay: Option<&Replay>)
         json!({
             "checked_at": a.made_at,
             "cards": a.cards.iter().map(|c| json!({
-                "title": c.title, "why": c.explanation, "steps": c.actions, "owner": c.owner,
+                "title": c.title, "severity": format!("{:?}", c.level), "why": c.explanation, "steps": c.actions, "owner": c.owner,
             })).collect::<Vec<_>>(),
         })
     });
     let replay = replay.map(|r| {
         json!({
             "dataset": r.setup.title,
-            "source": r.setup.source.describe(),
+            "source": if matches!(r.setup.source, crate::replay::Source::Demo(_)) {"Synthetic training scenario"}else{"Imported dataset"},
             "simulation_result": matches!(r.setup.source, crate::replay::Source::Demo(_)).then(||crate::scenarios::summary(r)),
             "readings": r.watches.iter().filter_map(|w|r.cursor.checked_sub(1).map(|i|format!("{} {} (learned {} to {})",w.spec.label,w.fmt(w.value(&r.data,i)),w.fmt(w.lo),w.fmt(w.hi)))).collect::<Vec<_>>(),
             "about": r.setup.about,

@@ -1,146 +1,176 @@
-use eframe::egui::{self, Align, Layout, RichText, Sense, Ui};
-
-use crate::ai::{Analyst, Card, CardKind, Source};
-use crate::findings;
+use super::{layers, machine_map};
+use crate::ai::{Analyst, CardKind, Source};
+use crate::findings::{self, Finding};
 use crate::sim::{Metric, Sim};
-use crate::theme::{self, medium, secondary, Level, INK, LINE, SECONDARY};
+use crate::theme::{self, LINE, Level, SECONDARY, medium, secondary};
+use eframe::egui::{self, RichText, Sense, Ui};
 
 pub enum Action {
     None,
     Analyse,
+    Open(usize, String),
 }
-
 #[derive(Default)]
 pub struct State {
     open: Option<String>,
 }
 
+fn sensor<'a>(f: &Finding, sim: &'a Sim) -> Option<&'a Metric> {
+    let (id, label) = f.metric_ref.as_ref()?.split_once('/')?;
+    sim.machines.iter().find(|m| m.id == id)?.metric(label)
+}
+
+fn eta(f: &Finding, sim: &Sim) -> Option<f64> {
+    if !f.key.starts_with("watch:") {
+        return None;
+    }
+    sensor(f, sim)?.minutes_to_limit().filter(|v| *v <= findings::WATCH_MINUTES)
+}
+
+pub(super) fn headline(f: &Finding, sim: &Sim) -> String {
+    if let Some(x) = sensor(f, sim) {
+        let label = match x.label {
+            "Cooling water out" => "Cooling water temperature",
+            "Mixing chamber" => "Chamber temperature",
+            "Median T1" => "Qubit lifetime",
+            "Readout SNR" => "Signal quality",
+            "TWPA gain" => "Amplifier gain",
+            _ => x.label,
+        };
+        if let Some(minutes) = eta(f, sim) {
+            let (direction, limit) = if x.slope_per_min(180) > 0. { ("rise above", x.hi) } else { ("fall below", x.lo) };
+            return format!("{label} may {direction} {} in about {:.0} min", x.fmt(limit), minutes.max(1.));
+        }
+        if f.watch {
+            return format!("{label} is close to its limit");
+        }
+        let (direction, limit) = if x.value > x.hi { ("above", x.hi) } else { ("below", x.lo) };
+        return format!("{label} is {} · {direction} {}", x.fmt(x.value), x.fmt(limit));
+    }
+    if let Some(name) = f.key.strip_prefix("material:") {
+        if let Some(m) = sim.materials.iter().find(|m| m.name == name) {
+            if f.watch {
+                return format!("{name} · low stock");
+            }
+            return format!("{name} · short by {} {}", m.needed - m.on_hand, m.unit);
+        }
+    }
+    if let Some(area) = f.key.strip_prefix("staff:") {
+        return format!("{area} needs more staff");
+    }
+    if let Some(id) = f.key.strip_prefix("qpu:") {
+        return format!("{id} failed testing");
+    }
+    f.text.clone()
+}
+
 pub fn show(ui: &mut Ui, sim: &Sim, analyst: &Analyst, state: &mut State) -> Action {
     let mut action = Action::None;
-
+    theme::title(ui, "Alerts");
+    let facts = findings::detect(sim);
+    let active: Vec<_> = facts.iter().filter(|f| !f.watch && f.level >= Level::Warning).collect();
+    let mut predicted: Vec<_> = facts.iter().filter(|f| eta(f, sim).is_some()).collect();
+    predicted.sort_by(|a, b| eta(a, sim).partial_cmp(&eta(b, sim)).unwrap_or(std::cmp::Ordering::Equal));
+    let near: Vec<_> = facts.iter().filter(|f| f.watch && eta(f, sim).is_none()).collect();
     ui.horizontal_wrapped(|ui| {
-        theme::title(ui, "Plant alerts");
-        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            if analyst.busy() {
-                ui.spinner();
-                ui.label(secondary("Checking…"));
-            } else if ui.button("Check again").clicked() {
-                action = Action::Analyse;
-            }
-            if let Some(a) = &analyst.current {
-                ui.label(secondary(format!("Checked {}", a.made_at)));
-            }
-        });
-    });
-
-    let found = findings::detect(sim);
-    let problems_now = found.iter().filter(|f| !f.watch && f.level >= Level::Warning).count();
-    let warnings_now = found.iter().filter(|f| f.watch).count();
-    let p = &sim.production;
-    theme::figures(ui, &[
-        (problems_now.to_string(), "problems", if problems_now > 0 { theme::CRITICAL } else { theme::GOOD }),
-        (warnings_now.to_string(), "early warnings", if warnings_now > 0 { theme::WARNING } else { INK }),
-        (format!("{}/{}", p.passed, p.target), "QPUs passed today", INK),
-    ]);
-    ui.add_space(22.0);
-
-    let Some(analysis) = &analyst.current else {
-        ui.horizontal(|ui| {
+        ui.label(secondary("Predictions assume the current trend continues."));
+        if analyst.busy() {
             ui.spinner();
-            ui.label(secondary("Checking the line…"));
-        });
-        return action;
-    };
-    if let Source::Rules { reason } = &analysis.source {
-        ui.collapsing("Using local checks · AI unavailable", |ui| {ui.label(secondary(reason));});
-        ui.add_space(8.0);
-    }
-    if findings::problem_set(&found) != analysis.problem_set && !analyst.busy() {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Something changed since the last check.").family(medium()));
-            if ui.link("Check again").clicked() {
-                action = Action::Analyse;
-            }
-        });
-        ui.add_space(8.0);
-    }
-
-    let problems: Vec<_> = analysis.cards.iter().filter(|c| c.kind == CardKind::Problem).collect();
-    let watches: Vec<_> = analysis.cards.iter().filter(|c| c.kind == CardKind::Watch).collect();
-
-    theme::section(ui, "Problems");
-    if problems.is_empty() {
-        ui.label(secondary("None. Everything is in range."));
-    }
-    for c in problems {
-        problem_row(ui, sim, c, state);
-    }
-
-    if !watches.is_empty() {
-        ui.add_space(20.0);
-        theme::section(ui, "Early warnings");
-        for c in watches {
-            problem_row(ui, sim, c, state);
+            ui.label(secondary("Checking with AI…"));
+        } else if ui.small_button("Refresh AI advice").clicked() {
+            action = Action::Analyse;
+        }
+    });
+    if let Some(a) = &analyst.current {
+        if let Source::Rules { reason } = &a.source {
+            ui.collapsing("Local checks only", |ui| {
+                ui.label(secondary(reason));
+            });
+        } else if a.problem_set != findings::problem_set(&facts) {
+            ui.label(secondary("Readings have changed since the last AI check."));
         }
     }
-    action
-}
-
-fn problem_row(ui: &mut Ui, sim: &Sim, c: &Card, state: &mut State) {
-    let open = state.open.as_deref() == Some(c.title.as_str());
-    let resp = theme::row(ui, c.level, open, |ui| {
-        let w = match c.level {
-            Level::Critical => "Critical",
-            Level::Serious => "Serious",
-            _ if c.kind == CardKind::Watch => "Watch",
-            _ => "Warning",
-        };
-        theme::row_head(ui, &c.title, 19.0, c.level, w);
-        if open {
-        if let Some(step) = c.actions.first() {
-            ui.label(step);
-        } else if !c.explanation.is_empty() {
-            ui.label(&c.explanation);
+    ui.add_space(8.);
+    let mut group = |ui: &mut Ui, title: &str, items: &[&Finding]| {
+        theme::section(ui, &format!("{title} ({})", items.len()));
+        if items.is_empty() {
+            ui.label(secondary("None right now."));
         }
-        if !c.owner.is_empty() {
-            ui.label(secondary(&c.owner));
-        }
-            ui.add_space(10.0);
-            if !c.explanation.is_empty() && !c.actions.is_empty() {
-                ui.label(&c.explanation);
+        let mut row = |ui: &mut Ui, f: &Finding| {
+            let open = state.open.as_deref() == Some(&f.key);
+            let location = layers::label(f);
+            let mut what = location;
+            if f.metric_ref.is_some() {
+                what.push_str(&format!("  /  {} {}", machine_map::name(&f.equipment), f.equipment));
             }
-            for (n, a) in c.actions.iter().enumerate().skip(1) {
-                ui.label(format!("{}. {a}", n + 1));
+            let response = theme::row(ui, f.level, open, |ui| {
+                ui.label(RichText::new(what).size(14.).family(medium()).color(f.level.color()));
+                ui.label(RichText::new(headline(f, sim)).size(17.).family(medium()));
+                ui.label(secondary(if open { "Hide details" } else { "Show details" }).size(14.));
+            });
+            if response.clicked() {
+                state.open = if open { None } else { Some(f.key.clone()) };
             }
-            if !c.metrics.is_empty() {
-                ui.add_space(8.0);
-                // Charts sit side by side, wrapping onto new lines when narrow.
-                let n = c.metrics.len() as f32;
-                let w = ((ui.available_width() - 24.0 * (n - 1.0)) / n).clamp(200.0, 340.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 24.0;
-                    for r in &c.metrics {
-                        ui.allocate_ui_with_layout(egui::vec2(w, 0.0), Layout::top_down(Align::Min), |ui| {
-                            ui.set_width(w);
-                            mini_chart(ui, sim, r)
-                        });
+            if open {
+                ui.push_id(&f.key, |ui| {
+                    if let Some(x) = sensor(f, sim) {
+                        ui.label(format!("Now {} · Normal {} to {}", x.fmt(x.value), x.fmt(x.lo), x.fmt(x.hi)));
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.), Sense::hover());
+                        sparkline(&ui.painter_at(rect), rect, x);
+                        ui.label(secondary("Last 10 minutes"));
+                    } else {
+                        ui.label(&f.text);
+                    }
+                    if let Some(a) = analyst.current.as_ref().filter(|a| matches!(a.source, Source::Ai)) {
+                        if let Some(c) = a.cards.iter().find(|c| {
+                            (c.kind == CardKind::Watch) == f.watch
+                                && (c.keys.contains(&f.key) || f.metric_ref.as_ref().is_some_and(|r| c.metrics.contains(r)))
+                        }) {
+                            ui.label(secondary(format!("AI advice · {}", a.made_at)));
+                            ui.label(&c.explanation);
+                            for step in &c.actions {
+                                ui.label(format!("• {step}"));
+                            }
+                            if !c.owner.is_empty() {
+                                ui.label(secondary(&c.owner));
+                            }
+                        }
+                    }
+                    for i in layers::affected(f) {
+                        if ui.link(format!("Open Layer {} · {}", i + 1, layers::LAYERS[i].name)).clicked() {
+                            action = Action::Open(i, f.equipment.clone());
+                        }
                     }
                 });
+                ui.add_space(10.);
             }
+        };
+        for f in items.iter().take(3) {
+            row(ui, f);
         }
-    });
-    if resp.clicked() {
-        state.open = if open { None } else { Some(c.title.clone()) };
+        if items.len() > 3 {
+            egui::CollapsingHeader::new(format!("{} more", items.len() - 3)).id_salt(title).show(ui, |ui| {
+                for f in items.iter().skip(3) {
+                    row(ui, f);
+                }
+            });
+        }
+    };
+    // Keep the same reading order when the window narrows.
+    if ui.available_width() >= 820. {
+        ui.columns(2, |cols| {
+            group(&mut cols[0], "Predicted problems", &predicted);
+            group(&mut cols[1], "Current problems", &active);
+        });
+    } else {
+        group(ui, "Predicted problems", &predicted);
+        ui.add_space(10.);
+        group(ui, "Current problems", &active);
     }
-}
-
-fn mini_chart(ui: &mut Ui, sim: &Sim, r: &str) {
-    let Some((mid, label)) = r.split_once('/') else { return };
-    let Some(m) = sim.machines.iter().find(|m| m.id == mid).and_then(|m| m.metric(label)) else { return };
-    ui.label(secondary(format!("{mid} {label}")));
-    ui.label(RichText::new(m.fmt(m.value)).family(medium()).size(20.0).color(m.level().color()));
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::hover());
-    sparkline(&ui.painter_at(rect), rect, m);
+    if !near.is_empty() {
+        ui.collapsing(format!("Low stock and readings near a limit ({})", near.len()), |ui| group(ui, "Keep an eye on", &near));
+    }
+    action
 }
 
 /// Last ten minutes of a reading, with its normal range shaded.
@@ -161,9 +191,40 @@ pub fn sparkline(p: &egui::Painter, rect: egui::Rect, metric: &Metric) {
             rect.bottom() - ((v - lo) / (hi - lo).max(1e-9)) as f32 * rect.height(),
         )
     };
-    let band = egui::Rect::from_min_max(egui::pos2(rect.left(), pos(t0, metric.hi).y), egui::pos2(rect.right(), pos(t0, metric.lo).y));
+    let band =
+        egui::Rect::from_min_max(egui::pos2(rect.left(), pos(t0, metric.hi).y), egui::pos2(rect.right(), pos(t0, metric.lo).y));
     p.rect_filled(band, 2, egui::Color32::from_rgb(0xE6, 0xEA, 0xEF));
     p.line_segment([egui::pos2(rect.left(), rect.bottom()), rect.right_bottom()], egui::Stroke::new(1.0, LINE));
     let color = if metric.level() == Level::Good { SECONDARY } else { metric.level().color() };
     p.add(egui::Shape::line(h.iter().map(|[t, v]| pos(*t, *v)).collect(), egui::Stroke::new(2.0, color)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prediction_and_breach_link_to_same_machine() {
+        let mut sim = Sim::new();
+        for is_prediction in [true, false] {
+            let facts = findings::detect(&sim);
+            let alert = facts.iter().find(|f| f.metric_ref.as_deref() == Some("CMP-02/Cooling water out")).unwrap();
+            assert_eq!(eta(alert, &sim).is_some(), is_prediction);
+            assert_eq!(headline(alert, &sim).contains("may"), is_prediction);
+            assert_eq!(layers::label(alert), "Layer 4 · Cooling");
+            assert_eq!(layers::affected(alert), [3]);
+            for _ in 0..600 {
+                sim.step();
+            }
+        }
+    }
+
+    #[test]
+    fn stock_and_failed_tests_have_locations() {
+        let facts = findings::detect(&Sim::new());
+        let wire = facts.iter().find(|f| f.key == "material:Indium bump-bond wire").unwrap();
+        assert_eq!(layers::affected(wire), [2]);
+        let failed = facts.iter().find(|f| f.key.starts_with("qpu:")).unwrap();
+        assert_eq!(layers::affected(failed), [4]);
+    }
 }

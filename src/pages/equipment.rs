@@ -37,7 +37,7 @@ fn state_word(s: MachineState) -> &'static str {
 }
 
 pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
-    theme::title(ui, "Equipment health");
+    theme::title(ui, "Machines");
     ui.collapsing("Test bench diagram", |ui| {
 
     // ---- Test bench diagram.
@@ -90,7 +90,7 @@ fn machine_row(ui: &mut Ui, m: &Machine, selected: bool) -> bool {
 
 fn lists(ui: &mut Ui, sim: &Sim, state: &mut State) {
     let attention: Vec<_> = sim.machines.iter().filter(|m| m.state() != MachineState::Running).collect();
-    theme::section(ui, "Needs attention");
+    theme::section(ui, "Check these machines");
     if attention.is_empty() {
         ui.label(secondary("Nothing. All equipment is in range."));
     }

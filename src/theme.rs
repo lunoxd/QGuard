@@ -75,12 +75,14 @@ pub fn figure(ui: &mut Ui, value: &str, label: &str, color: Color32) {
 
 /// A row of figures that wraps onto more lines when the window is narrow.
 pub fn figures(ui: &mut Ui, items: &[(String, &str, Color32)]) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(26.0, 10.0);
-        for (value, label, color) in items {
-            figure(ui, value, label, *color);
-        }
-    });
+    let cols = ((ui.available_width()/133.).floor() as usize).clamp(1,items.len().max(1));
+    for chunk in items.chunks(cols) {
+        ui.columns(cols, |cells|{
+            for (cell,(value,label,color)) in cells.iter_mut().zip(chunk) {
+                figure(cell,value,label,*color);
+            }
+        });
+    }
 }
 
 /// Title that wraps, with a status word kept on the right.

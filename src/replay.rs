@@ -2,7 +2,7 @@
 //!
 //! A dataset is loaded from Hugging Face (datasets-server API), a CSV link, a CSV
 //! inside a zip, or a local file. Rows are played back in order. Each watched
-//! reading gets a normal range learned from the first rows (mean ± 3σ). A reading
+//! reading gets a normal range learned from the first rows (padded percentiles). A reading
 //! that stays outside its range, or a row the dataset itself labels as a failure,
 //! raises an alert. The AI (via Rapid Router) writes the alert, and a macOS
 //! notification is sent.
@@ -23,6 +23,7 @@ use crate::theme::Level;
 
 #[derive(Clone, Debug)]
 pub enum Source {
+    LeedsExcerpt,
     Demo(crate::scenarios::Scenario),
     HuggingFace { dataset: String, config: String, split: String, filter: Option<String> },
     /// http(s) link or local path to a CSV, or to a zip holding the CSV.
@@ -32,6 +33,7 @@ pub enum Source {
 impl Source {
     pub fn describe(&self) -> String {
         match self {
+            Source::LeedsExcerpt => "Vaughan et al. (2022), University of Leeds · doi:10.5518/1164 · CC BY 4.0".into(),
             Source::Demo(_) => "Synthetic training scenario".into(),
             Source::HuggingFace { dataset, split, filter, .. } => match filter {
                 Some(f) => format!("huggingface.co/datasets/{dataset} ({split}, where {f})"),
@@ -149,6 +151,22 @@ pub fn presets() -> Vec<Setup> {
         transform: Transform::Scale(k),
     };
     vec![
+        Setup {
+            title: "Cryostat heat rise · Leeds".into(),
+            component: "Layer 4 · Cooling".into(),
+            expect: "Recorded warming and recovery".into(),
+            about: "University of Leeds experiment. Watch the mixing chamber warm above its initial baseline. The log does not establish a machine failure.".into(),
+            source: Source::LeedsExcerpt,
+            max_rows: 1200,
+            skip_rows: 0,
+            row_filter: None,
+            sort_by: None,
+            rename: vec![],
+            x: XAxis { column: Some("Time(secs)".into()), label: "hours".into(), scale: 1.0 / 3600.0 },
+            watch: vec![w("MC RuO2 T(K)", "Mixing chamber", "mK", 1000.0), w("PT2 Plate T(K)", "4 K plate", "K", 1.0)],
+            failure: None,
+            baseline_rows: 250,
+        },
         Setup {
             title: "IBM quantum processor: T1 drift on ibm_fez qubit 0".into(),
             component: "Quantum processing unit".into(),
@@ -546,6 +564,10 @@ fn load_file(location: &str, zip_member: Option<&str>, p: &Progress) -> Result<T
     } else {
         bytes
     };
+    parse_csv(text_bytes,p)
+}
+
+fn parse_csv(text_bytes: Vec<u8>, p: &Progress) -> Result<Table,String> {
     say(p, "Reading rows…");
     // UTF-8, else Latin-1 (instrument logs); drop NUL padding, BOM and old Mac line endings.
     let text = match String::from_utf8(text_bytes) {
@@ -595,6 +617,7 @@ fn load_file(location: &str, zip_member: Option<&str>, p: &Progress) -> Result<T
 
 pub fn load(setup: &Setup, p: &Progress) -> Result<Dataset, String> {
     let mut table = match &setup.source {
+        Source::LeedsExcerpt => parse_csv(include_bytes!("../assets/leeds-warming.csv").to_vec(),p)?,
         Source::Demo(case) => return Ok(case.data()),
         Source::HuggingFace { dataset, config, split, filter } => load_hf(
             dataset,
@@ -938,7 +961,7 @@ impl Replay {
 
     fn finish_alert(&mut self, id: usize, state: AiState) {
         let title = self.setup.title.clone();
-        if matches!(self.setup.source, Source::Demo(_)) { self.alerts[id].ai = state; return; }
+        if matches!(self.setup.source, Source::Demo(_) | Source::LeedsExcerpt) { self.alerts[id].ai = state; return; }
         let a = &mut self.alerts[id];
         a.ai = state;
         if a.notified {
@@ -985,7 +1008,7 @@ impl Replay {
         });
         let system = format!(
             r#"You write real-time alerts for QuantumGuard, which monitors quantum-computer hardware and production equipment.
-A dataset is being replayed. Identify synthetic events as simulations. Use the source field to distinguish demo data from recordings. A monitoring rule was evaluated and a rule has just fired. Write the alert a technician sees.
+A dataset is being replayed. Identify synthetic events as simulations. Use the source field to distinguish demo data from recordings. A monitoring rule just fired. Write the alert a technician sees.
 Use only the facts given. Do not invent readings, causes or events. Say plainly when the cause cannot be told from the data.
 Name the likely failure mode from this knowledge base when the evidence fits:
 {FAILURE_MODES}
@@ -1126,3 +1149,60 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod scenario_ai {
+    use super::*;
+    #[test]
+    fn simulation_prompt_only_uses_observed_data() {
+        let case=crate::scenarios::Scenario::Cooling;
+        let mut r=Replay::new(case.setup(),case.data());
+        r.run_to_end();
+        let messages=r.alert_prompt(0);
+        let body:serde_json::Value=serde_json::from_str(&messages[1].content).unwrap();
+        assert_eq!(body["source"],"Synthetic training scenario");
+        assert!(body["earlier_alerts_this_run"].as_array().unwrap().is_empty());
+        assert!(body["trigger"].as_str().unwrap().contains("CMP-02"));
+        assert_eq!(body["readings"][1]["now"],r.watches[1].fmt(r.watches[1].value(&r.data,r.alerts[0].row)));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_scenario_explanation() {
+        let _=dotenvy::dotenv();
+        let cfg=LlmConfig::from_env().expect("Rapid Router settings");
+        let case=crate::scenarios::Scenario::Cooling;
+        let mut r=Replay::new(case.setup(),case.data());
+        r.run_to_end();
+        let reply=llm::chat(&cfg,&r.alert_prompt(0),true).expect("scenario AI");
+        match parse_alert(&reply).unwrap() {
+            AiState::Done{title,summary,actions}=> {
+                assert!(!title.is_empty() && !summary.is_empty() && !actions.is_empty());
+                println!("{title} · {summary}");
+            }
+            _=>panic!("Expected an explanation"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod warming_test {
+    use super::*;
+
+    #[test]
+    fn recorded_warming_and_recovery() {
+        let setup = presets().into_iter().find(|p| matches!(p.source,Source::LeedsExcerpt)).unwrap();
+        let data = load(&setup,&Arc::new(Mutex::new(String::new()))).unwrap();
+        assert_eq!(data.rows,1200);
+        let mut r = Replay::new(setup,data);
+        r.run_to_end();
+        let w=&r.watches[0];
+        let peak=(0..r.cursor).map(|i|w.value(&r.data,i)).fold(f64::NEG_INFINITY,f64::max);
+        println!("{} samples · baseline {:.2}–{:.2} mK · peak {:.2} mK · {} alerts",r.cursor,w.lo,w.hi,peak,r.alerts.len());
+        for event in &r.alerts { println!("Sample {} · {}",event.row+1,event.trigger); }
+        assert!(r.alerts.iter().any(|a|a.watch==Some(0)));
+        assert!(r.alerts.iter().all(|a|a.row>=r.baseline_rows() && a.watch.is_some()));
+        assert!((91.4..91.5).contains(&peak));
+        assert!((r.cursor-30..r.cursor).all(|i|(w.lo..=w.hi).contains(&w.value(&r.data,i))));
+    }
+}

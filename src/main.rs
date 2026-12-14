@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Margin, RichText};
 
 use sim::{MachineState, Sim, Stock, Verdict};
-use theme::{bold, medium, Level, INK, SECONDARY};
+use theme::{INK, Level, SECONDARY, bold, medium};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -23,7 +23,7 @@ enum Page {
     Line,
     Equipment,
     Testing,
-    Replay,
+    Scenarios,
 }
 
 struct QuantumGuard {
@@ -45,7 +45,7 @@ struct QuantumGuard {
 impl QuantumGuard {
     fn new() -> Self {
         Self {
-            sim: Sim::new(),
+            sim: Sim::healthy(),
             last_tick: Instant::now(),
             last_frame: Instant::now(),
             page: Page::Layers,
@@ -97,23 +97,27 @@ impl QuantumGuard {
         let resp = ui.interact(resp.rect, ui.scope_id().with(("nav", name)), egui::Sense::click());
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.page = page;
-            if ui.ctx().content_rect().width() < 1040.0 { self.chat.open=false; }
+            if ui.ctx().content_rect().width() < 1040.0 {
+                self.chat.open = false;
+            }
         }
     }
 }
 
 impl eframe::App for QuantumGuard {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render(ui);
+    }
+}
+
+impl QuantumGuard {
+    fn render(&mut self, ui: &mut egui::Ui) {
         self.tick();
         ui.ctx().request_repaint_after(Duration::from_millis(250));
         let dt = self.last_frame.elapsed().as_secs_f32().min(0.5);
         self.last_frame = Instant::now();
         self.replay.update(dt, ui.ctx());
 
-        // First check as soon as the app opens; afterwards on request.
-        if self.analyst.current.is_none() && !self.analyst.busy() {
-            self.analyst.start(&self.sim, ui.ctx());
-        }
         self.analyst.poll();
         self.chat.poll();
         // ⌘K opens or closes the assistant.
@@ -123,7 +127,7 @@ impl eframe::App for QuantumGuard {
         let width = ui.available_width();
 
         // Counts for the sidebar.
-        let problems = findings::detect(&self.sim).iter().filter(|f| !f.watch && f.level >= Level::Warning).count();
+        let problems = findings::detect(&self.sim).iter().filter(|f| f.level >= Level::Warning).count();
         let line_issues = self.sim.materials.iter().filter(|m| m.stock() <= Stock::Short).count()
             + self
                 .sim
@@ -131,12 +135,8 @@ impl eframe::App for QuantumGuard {
                 .iter()
                 .filter(|c| self.sim.staff.iter().filter(|s| s.area == c.area && s.attendance.on_site()).count() < c.required)
                 .count();
-        let equipment_issues = self
-            .sim
-            .machines
-            .iter()
-            .filter(|m| matches!(m.state(), MachineState::Fault | MachineState::Warning))
-            .count();
+        let equipment_issues =
+            self.sim.machines.iter().filter(|m| matches!(m.state(), MachineState::Fault | MachineState::Warning)).count();
         let in_test = self.sim.qpus.iter().filter(|q| q.verdict == Verdict::Testing).count();
         let replay_alerts = self.replay.replay.as_ref().map_or(0, |r| r.alerts.len());
 
@@ -145,24 +145,24 @@ impl eframe::App for QuantumGuard {
             .resizable(false)
             .frame(egui::Frame::new().fill(theme::SIDEBAR).inner_margin(Margin { left: 12, right: 12, top: 14, bottom: 12 }))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(12.0);
-                    ui.add(egui::Label::new(RichText::new("QuantumGuard").family(bold()).size(19.0).color(INK)).truncate());
-                });
-                ui.label(theme::secondary("   Simulated plant"));
+                ui.label(RichText::new("QuantumGuard").family(bold()).size(18.0).color(INK));
+                ui.label(theme::secondary("Simulated plant"));
                 ui.add_space(10.0);
                 self.nav(ui, Page::Layers, "Layers", 0, Level::Neutral);
                 self.nav(ui, Page::Now, "Alerts", problems, Level::Critical);
                 self.nav(ui, Page::Line, "Production", line_issues, Level::Warning);
-                self.nav(ui, Page::Equipment, "Equipment", equipment_issues, Level::Warning);
-                self.nav(ui, Page::Testing, "Testing", in_test, Level::Neutral);
-                self.nav(ui, Page::Replay, "Replay", replay_alerts, Level::Warning);
+                self.nav(ui, Page::Equipment, "Machines", equipment_issues, Level::Warning);
+                self.nav(ui, Page::Testing, "QPU tests", in_test, Level::Neutral);
+                self.nav(ui, Page::Scenarios, "Scenarios", replay_alerts, Level::Warning);
                 ui.add_space(16.0);
                 let ask = if self.chat.open { "Close AI" } else { "Ask AI  ⌘K" };
                 if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(RichText::new(ask).family(medium()))).clicked() {
                     self.chat.open = !self.chat.open;
                 }
 
+                if ui.available_height() < 95.0 {
+                    return;
+                }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.horizontal(|ui| {
                         ui.add_space(14.0);
@@ -170,7 +170,12 @@ impl eframe::App for QuantumGuard {
                             if !self.ai_ready {
                                 ui.label(RichText::new("AI not set up").color(theme::WARNING));
                             }
-                            ui.label(RichText::new(chrono::Local::now().format("%H:%M").to_string()).family(bold()).size(22.0).color(INK));
+                            ui.label(
+                                RichText::new(chrono::Local::now().format("%H:%M").to_string())
+                                    .family(bold())
+                                    .size(22.0)
+                                    .color(INK),
+                            );
                             ui.label(RichText::new(chrono::Local::now().format("%a %d %b").to_string()).color(SECONDARY));
                         });
                     });
@@ -178,10 +183,10 @@ impl eframe::App for QuantumGuard {
             });
 
         if self.chat.open && width < 1040.0 {
-            egui::CentralPanel::default().show(ui,|ui|{
-                if let Some(q)=ask_panel(ui,&mut self.chat) {
-                    let snap=chat::snapshot(&self.sim,self.analyst.current.as_ref(),self.replay.replay.as_ref());
-                    self.chat.ask(q,snap,ui.ctx());
+            egui::CentralPanel::default().show(ui, |ui| {
+                if let Some(q) = ask_panel(ui, &mut self.chat) {
+                    let snap = chat::snapshot(&self.sim, self.analyst.current.as_ref(), self.replay.replay.as_ref());
+                    self.chat.ask(q, snap, ui.ctx());
                 }
             });
             return;
@@ -192,7 +197,7 @@ impl eframe::App for QuantumGuard {
             let replay = self.replay.replay.as_ref();
             egui::Panel::right("ask")
                 .default_size(if width < 1100.0 { 300.0 } else { 360.0 })
-                .size_range(300.0..=(width-720.0).min(520.0))
+                .size_range(300.0..=(width - 720.0).min(520.0))
                 .resizable(true)
                 .frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(Margin::same(18)))
                 .show(ui, |ui| {
@@ -213,14 +218,28 @@ impl eframe::App for QuantumGuard {
                     match self.page {
                         Page::Layers => pages::layers::show(ui, &self.sim, &mut self.layers),
                         Page::Now => {
-                            if let pages::overview::Action::Analyse = pages::overview::show(ui, &self.sim, &self.analyst, &mut self.now) {
-                                self.analyst.start(&self.sim, ui.ctx());
+                            match pages::overview::show(ui, &self.sim, &self.analyst, &mut self.now) {
+                                pages::overview::Action::Analyse => self.analyst.start(&self.sim,ui.ctx()),
+                                pages::overview::Action::Open(layer,id) => {
+                                    self.layers.select(layer,&id);
+                                    self.page=Page::Layers;
+                                    ui.ctx().request_repaint();
+                                }
+                                pages::overview::Action::None => {}
                             }
                         }
                         Page::Line => pages::production::show(ui, &self.sim, &mut self.line),
                         Page::Equipment => pages::equipment::show(ui, &self.sim, &mut self.equipment),
                         Page::Testing => pages::testing::show(ui, &self.sim, &mut self.testing),
-                        Page::Replay => pages::simulation::show(ui, &mut self.replay),
+                        Page::Scenarios => {
+                            if pages::simulation::show(ui, &mut self.replay) {
+                                self.chat.open=true;
+                                if !self.chat.busy() {
+                                    let snap=chat::snapshot(&self.sim,self.analyst.current.as_ref(),self.replay.replay.as_ref());
+                                    self.chat.ask("Explain only the selected scenario run so far. What changed first, what is the current state, and what should I check next?".into(),snap,ui.ctx());
+                                }
+                            }
+                        }
                     }
                 });
             });
@@ -243,7 +262,12 @@ fn main() -> eframe::Result {
         eframe::NativeOptions { viewport, ..Default::default() },
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(QuantumGuard::new()))
+            let mut app = QuantumGuard::new();
+            if std::env::args().any(|arg| arg == "--warming" || arg == "--demo") {
+                app.page = Page::Scenarios;
+                app.replay.start_heat_example(&cc.egui_ctx, std::env::args().any(|arg| arg == "--warming"));
+            }
+            Ok(Box::new(app))
         }),
     )
 }
@@ -308,4 +332,94 @@ fn ask_panel(ui: &mut egui::Ui, chat: &mut chat::Chat) -> Option<String> {
         });
     });
     send
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    #[test]
+    fn navigation_and_chat_stay_inside_window() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = QuantumGuard::new();
+        app.analyst.current =
+            Some(ai::Analysis { cards: vec![], made_at: "12:00".into(), source: ai::Source::Ai, problem_set: vec![] });
+        let mut clipped = vec![];
+        for (width, height) in [(1200., 780.), (1040., 560.), (760., 520.), (1440., 900.)] {
+            for open in [false, true] {
+                app.chat.open = open;
+                for page in [Page::Layers, Page::Line, Page::Equipment, Page::Now, Page::Testing, Page::Scenarios] {
+                    app.page = page;
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))),
+                            ..Default::default()
+                        },
+                        |ui| app.render(ui),
+                    );
+                    out.textures_delta.clear();
+                    for item in out.shapes {
+                        if let egui::Shape::Text(t) = item.shape {
+                            let bounds = t.visual_bounding_rect();
+                            if bounds.right() > item.clip_rect.right() + 2. || bounds.left() < item.clip_rect.left() - 2. {
+                                clipped.push((width, open, t.galley.text().to_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(clipped.is_empty(), "{clipped:?}");
+    }
+    #[test]
+    fn prediction_opens_the_right_machine() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = QuantumGuard::new();
+        app.sim=Sim::new();
+        app.page = Page::Now;
+        app.analyst.current =
+            Some(ai::Analysis { cards: vec![], made_at: "12:00".into(), source: ai::Source::Ai, problem_set: vec![] });
+        let mut frame = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 1000.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.render(ui),
+            );
+            out.textures_delta.clear();
+            out.shapes
+                .into_iter()
+                .filter_map(|item| {
+                    if let egui::Shape::Text(t) = item.shape {
+                        Some((t.galley.text().to_owned(), t.visual_bounding_rect().center()))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        for label in ["Compressor CMP-02", "Open Layer 4", "CMP-01"] {
+            let labels = frame(vec![]);
+            let pos =
+                labels.iter().find(|(text, _)| text.contains(label)).unwrap_or_else(|| panic!("Missing {label} in {labels:?}")).1;
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            if label == "Open Layer 4" {
+                assert!(frame(vec![]).iter().any(|(s, _)| s.contains("Pulse-tube compressor 2")));
+            }
+        }
+        assert!(frame(vec![]).iter().any(|(s, _)| s.contains("Pulse-tube compressor 1")));
+    }
 }

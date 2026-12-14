@@ -423,6 +423,11 @@ fn machines() -> Vec<Machine> {
         mk(id, name, area, FAB_GROUP, Fab, output_label, output_today, metrics)
     };
     let mut list = vec![
+        fab("WB-01", "Ultrasonic wire bonder", "Back-end", "wires bonded", 432, vec![
+            Metric::new("Tool vibration", "µm", 2, 0.4, 1.2, 0.8, 0.01),
+            Metric::new("Bond pull strength", "mN", 1, 30., 60., 45., 0.3),
+            Metric::new("Tool temperature", "°C", 1, 20., 40., 29., 0.2),
+        ]),
         fab("EBL-01", "E-beam lithography", "Lithography", "wafers written", 3, vec![
             Metric::new("Stage temperature", "°C", 3, 21.95, 22.05, 22.0, 0.006),
             Metric::new("Column vacuum", "×10⁻⁷ mbar", 2, 0.5, 3.0, 1.4, 0.05),
@@ -476,6 +481,11 @@ fn machines() -> Vec<Machine> {
         // Built once at startup, so leaking these few short strings is fine.
         let id = |p: &str| -> &'static str { Box::leak(format!("{p}-0{b}").into_boxed_str()) };
         let name = |p: &str| -> &'static str { Box::leak(format!("{p} {b}").into_boxed_str()) };
+        list.push(mk(id("VNA"), name("Vector network analyzer"), area, group, ControlElectronics, "sweeps", 46 * b, vec![
+            Metric::new("Cable loss", "dB", 2, 0., 3., 1.2, 0.01),
+            Metric::new("Resonance shift", "MHz", 2, 0., 2., 0.5, 0.01),
+            Metric::new("Reference temperature", "°C", 1, 18., 26., 22., 0.1),
+        ]));
         list.push(mk(id("DR"), name("Dilution refrigerator"), area, group, DilutionRefrigerator, "QPUs tested", 3 - b, vec![
             Metric::new("Mixing chamber", "mK", 2, 5.0, 15.0, 9.6, 0.15),
             Metric::new("4 K stage", "K", 2, 3.0, 4.5, 3.6, 0.02),
@@ -660,6 +670,22 @@ impl Qpu {
         }
     }
 
+    // Deterministic sample measurements for the healthy demonstration batch.
+    fn seed_healthy(&mut self) {
+        for (i,q) in self.qubits.iter_mut().enumerate(){
+            q.working=true;
+            q.t1_us=98.+(i*17%35) as f64;
+            q.t2_us=q.t1_us*0.78;
+            q.f1q=99.94+(i%5) as f64*0.01;
+            q.readout=98.+(i%8) as f64*0.1;
+        }
+        self.junction_spread_pct=1.6;
+        self.f2q=99.5;
+        if self.finished_at.is_some(){
+            self.verdict=if self.checks().iter().all(|c|c.pass){Verdict::Pass}else{Verdict::Fail};
+        }
+    }
+
     fn finished(mut self, at: &str) -> Self {
         self.stage = TEST_STAGES.len();
         self.verdict = if self.checks().iter().all(|c| c.pass) { Verdict::Pass } else { Verdict::Fail };
@@ -799,10 +825,15 @@ pub struct Sim {
     pub qpus: Vec<Qpu>,
     pub production: Production,
     next_serial: u32,
+    healthy_demo: bool,
 }
 
 impl Sim {
-    pub fn new() -> Self {
+    // The fault-injection fixture is kept for the original regression tests.
+    #[cfg(test)]
+    pub fn new() -> Self { Self::build(false) }
+    pub fn healthy() -> Self { Self::build(true) }
+    fn build(healthy_demo:bool) -> Self {
         let mut rng = Rng::new(0x5EED_0F_0B17);
         let mut qpus = vec![
             Qpu::generate("QPU24-0412".into(), "B-1207", "DR-01", 1.0, &mut rng).finished("Yesterday 21:40"),
@@ -820,6 +851,28 @@ impl Sim {
         qpus.push(b);
 
         let mut machines = machines();
+        let mut inventory=materials();
+        let mut team=staff();
+        if healthy_demo {
+            // Seed a steady shift without changing any detection or acceptance limits.
+            for item in &mut inventory {
+                if item.stock()!=Stock::Available {item.on_hand=item.reorder_at.max(item.needed)*2.;}
+            }
+            for person in &mut team {
+                person.attendance=Attendance::Present;
+                person.check_in=Some("05:55");
+            }
+            for m in &mut machines {
+                m.maintenance=false;
+                for x in &mut m.metrics {
+                    x.drift=0.;
+                    let span=x.hi-x.lo;
+                    x.base=x.base.clamp(x.lo+0.25*span,x.hi-0.25*span);
+                    x.noise=x.noise.min(0.004*span);
+                }
+            }
+            for q in &mut qpus { q.seed_healthy(); }
+        }
         // Pre-fill history so the charts have the last ten minutes on launch.
         let mut sim_t = -(HISTORY_SECS as f64);
         for _ in 0..HISTORY_SECS {
@@ -844,8 +897,9 @@ impl Sim {
         Self {
             rng,
             t: 0.0,
-            materials: materials(),
-            staff: staff(),
+            materials: inventory,
+            staff: team,
+            healthy_demo,
             coverage: coverage(),
             machines,
             qpus,
@@ -886,7 +940,8 @@ impl Sim {
             let quality = self.rng.range(0.82, 1.08);
             let serial = format!("QPU24-{:04}", self.next_serial);
             self.next_serial += 1;
-            let q = Qpu::generate(serial, "B-1208", fridge, quality, &mut self.rng);
+            let mut q = Qpu::generate(serial, "B-1208", fridge, quality, &mut self.rng);
+            if self.healthy_demo {q.seed_healthy();}
             self.qpus.push(q);
         }
         if let Some(s) = self.production.stages.iter_mut().find(|s| s.name == "Cryo test") {

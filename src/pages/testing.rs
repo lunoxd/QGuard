@@ -1,7 +1,7 @@
 use eframe::egui::{self, RichText, Sense, Stroke, Ui};
 
-use crate::sim::{Qpu, Sim, Verdict, GRID_COLS, QUBITS, TEST_STAGES};
-use crate::theme::{self, bold, medium, secondary, Level, ACCENT, INK};
+use crate::sim::{GRID_COLS, QUBITS, Qpu, Sim, TEST_STAGES, Verdict};
+use crate::theme::{self, ACCENT, INK, Level, bold, medium, secondary};
 
 pub struct State {
     pub selected: String,
@@ -22,29 +22,32 @@ fn verdict(q: &Qpu) -> (Level, String) {
 }
 
 pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
-    theme::title(ui, "QPU test results");
+    theme::title(ui, "QPU tests");
 
     let done: Vec<_> = sim.qpus.iter().filter(|q| q.verdict != Verdict::Testing).collect();
     let passed = done.iter().filter(|q| q.verdict == Verdict::Pass).count();
     let failed = done.len() - passed;
     let y = if done.is_empty() { "–".into() } else { format!("{:.0}%", 100.0 * passed as f64 / done.len() as f64) };
-    theme::figures(ui, &[
-        (passed.to_string(), "passed", INK),
-        (failed.to_string(), "failed", if failed > 0 { theme::CRITICAL } else { INK }),
-        (y, "yield", INK),
-        ((sim.qpus.len() - done.len()).to_string(), "in test", INK),
-    ]);
+    theme::figures(
+        ui,
+        &[
+            (passed.to_string(), "passed", INK),
+            (failed.to_string(), "failed", if failed > 0 { theme::CRITICAL } else { INK }),
+            (y, "pass rate", INK),
+            ((sim.qpus.len() - done.len()).to_string(), "in test", INK),
+        ],
+    );
     ui.add_space(22.0);
 
-    if ui.available_width()<860. {
-        egui::ComboBox::from_id_salt("unit").width(ui.available_width()).selected_text(&state.selected).show_ui(ui,|ui|{
-            for q in sim.qpus.iter().rev(){
-                ui.selectable_value(&mut state.selected,q.serial.clone(),format!("{} · {} · {}",q.serial,q.fridge,verdict(q).1));
+    if ui.available_width() < 860. {
+        egui::ComboBox::from_id_salt("unit").width(ui.available_width()).selected_text(&state.selected).show_ui(ui, |ui| {
+            for q in sim.qpus.iter().rev() {
+                ui.selectable_value(&mut state.selected, q.serial.clone(), format!("{} · {} · {}", q.serial, q.fridge, verdict(q).1));
             }
         });
-        if let Some(q)=sim.qpus.iter().find(|q|q.serial==state.selected){
-            ui.label(secondary(format!("{} · batch {}",q.fridge,q.batch)));
-            unit(ui,q);
+        if let Some(q) = sim.qpus.iter().find(|q| q.serial == state.selected) {
+            ui.label(secondary(format!("{} · batch {}", q.fridge, q.batch)));
+            unit(ui, q);
         }
         return;
     }
@@ -54,7 +57,7 @@ pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
         ui,
         0.4,
         |ui| {
-            theme::section(ui, "Units");
+            theme::section(ui, "Choose a QPU");
             for q in sim.qpus.iter().rev() {
                 let (level, text) = verdict(q);
                 let clicked = theme::row(ui, level, q.serial == state.selected, |ui| {
@@ -98,18 +101,21 @@ fn unit(ui: &mut Ui, q: &Qpu) {
         measured.sort_by_key(|c| c.pass);
         theme::section(ui, "Results");
         for c in measured {
-            ui.horizontal_wrapped(|ui|{
+            ui.horizontal_wrapped(|ui| {
                 ui.label(c.label);
                 ui.label(RichText::new(&c.value).family(medium()));
-                if c.pass { theme::word(ui,Level::Good,"Pass"); }
-                else {theme::word(ui,Level::Critical,&format!("Fail · needs {}",c.limit));}
+                if c.pass {
+                    theme::word(ui, Level::Good, "Pass");
+                } else {
+                    theme::word(ui, Level::Critical, &format!("Fail · needs {}", c.limit));
+                }
             });
         }
         ui.add_space(16.0);
     }
 
     if q.done(2) {
-        ui.collapsing("Qubit map", |ui|qubit_map(ui,q));
+        ui.collapsing("Qubit map", |ui| qubit_map(ui, q));
     }
 }
 
@@ -124,7 +130,8 @@ fn qubit_map(ui: &mut Ui, q: &Qpu) {
     let p = ui.painter_at(rect.expand(3.0));
     for (i, qb) in q.qubits.iter().enumerate() {
         let (r, c) = (i / GRID_COLS, i % GRID_COLS);
-        let cr = egui::Rect::from_min_size(rect.min + egui::vec2(c as f32 * (cell + gap), r as f32 * (cell + gap)), egui::vec2(cell, cell));
+        let cr =
+            egui::Rect::from_min_size(rect.min + egui::vec2(c as f32 * (cell + gap), r as f32 * (cell + gap)), egui::vec2(cell, cell));
         let resp = ui.interact(cr, ui.scope_id().with(("qb", &q.serial, i)), Sense::hover());
         let (fill, ink, label) = if !qb.working {
             (egui::Color32::from_rgb(0xF8, 0xE1, 0xE1), theme::CRITICAL, "✕".to_string())
@@ -152,6 +159,10 @@ fn qubit_map(ui: &mut Ui, q: &Qpu) {
         });
     }
     ui.add_space(6.0);
-    let note = if measured { "Numbers are T1 in µs. Darker is longer, which is better. ✕ means not working." } else { "T1 shows after the coherence stage." };
+    let note = if measured {
+        "Numbers are T1 in µs. Darker is longer, which is better. ✕ means not working."
+    } else {
+        "T1 shows after the coherence stage."
+    };
     ui.label(secondary(note));
 }

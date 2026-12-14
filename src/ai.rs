@@ -23,6 +23,7 @@ pub enum CardKind {
 
 #[derive(Clone)]
 pub struct Card {
+    pub keys: Vec<String>,
     pub kind: CardKind,
     pub level: Level,
     pub title: String,
@@ -146,6 +147,8 @@ fn prompt(sim: &Sim, found: &[Finding]) -> Vec<ChatMessage> {
         .collect();
     let snapshot = json!({
         "findings": found.iter().map(|f| json!({
+            "key": f.key,
+            "layer": crate::pages::layers::label(f),
             "kind": if f.level == Level::Neutral { "info" } else if f.watch { "early_warning" } else { "problem" },
             "severity": format!("{:?}", f.level).to_lowercase(),
             "component": f.component.map(|c| c.name()),
@@ -168,7 +171,7 @@ fn prompt(sim: &Sim, found: &[Finding]) -> Vec<ChatMessage> {
 Each cryogenic test bench is a stack of five components: {components}.
 Fab and back-end equipment, materials and staffing also affect production.
 
-Turn the findings into the cards shown on the plant Overview.
+Give advice for the Alerts page. Copy the exact key of every finding covered by each card into its keys array. Keep predictions separate from current problems.
 Rules:
 - Use only the facts in the snapshot. Never invent readings, numbers, people or events.
 - Group findings that share a cause into ONE card and explain the chain, e.g. compressor cooling water warming → fridge mixing chamber warming → qubit T1 falling.
@@ -186,6 +189,7 @@ Knowledge base of failure modes:
 Reply with one JSON object only:
 {{
   "cards": [{{
+    "keys": ["exact finding key"],
     "type": "problem" | "watch",
     "severity": "critical" | "serious" | "warning",
     "title": "under 7 words, equipment by plain name not ID, e.g. 'Bench 2 compressor running hot'",
@@ -212,6 +216,7 @@ struct RawAnalysis {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RawCard {
+    keys: Vec<String>,
     #[serde(rename = "type")]
     kind: String,
     severity: String,
@@ -232,6 +237,7 @@ fn parse(text: &str, valid_refs: &[String]) -> Result<Vec<Card>, String> {
         .into_iter()
         .filter(|c| !c.title.trim().is_empty())
         .map(|c| Card {
+            keys: c.keys,
             kind: if c.kind.eq_ignore_ascii_case("watch") { CardKind::Watch } else { CardKind::Problem },
             level: match c.severity.to_lowercase().as_str() {
                 "critical" => Level::Critical,
@@ -255,6 +261,7 @@ fn rules_only(found: &[Finding], made_at: String, set: Vec<String>, reason: Stri
         .iter()
         .filter(|f| f.level != Level::Neutral)
         .map(|f| Card {
+            keys: vec![f.key.clone()],
             kind: if f.watch { CardKind::Watch } else { CardKind::Problem },
             level: f.level,
             title: f.equipment.clone(),

@@ -1,6 +1,58 @@
+mod machine_map;
 pub mod equipment;
+pub mod layers;
 pub mod overview;
 pub mod production;
 pub mod simulation;
 pub mod testing;
-pub mod layers;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ai, replay, scenarios, sim, theme};
+    use eframe::egui;
+
+    #[test]
+    fn page_content_fits_available_width() {
+        let sim = sim::Sim::new();
+        let mut state = simulation::State::default();
+        let case = scenarios::Scenario::Cooling;
+        let mut playback = replay::Replay::new(case.setup(), case.data());
+        playback.run_to_end();
+        state.replay = Some(playback);
+        let mut overflow = vec![];
+        for expanded in [true, false] {
+            for width in [420., 504., 805., 860., 930., 1280.] {
+                let ctx = egui::Context::default();
+                theme::apply(&ctx);
+                ctx.memory_mut(|m| m.set_everything_is_visible(expanded));
+                for page in ["Layers", "Production", "Testing", "Equipment", "Alerts", "Scenarios"] {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 2000.))),
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        ui.set_width(width);
+                        match page {
+                            "Layers" => layers::show(ui, &sim, &mut Default::default()),
+                            "Production" => production::show(ui, &sim, &mut Default::default()),
+                            "Testing" => testing::show(ui, &sim, &mut Default::default()),
+                            "Equipment" => equipment::show(ui, &sim, &mut Default::default()),
+                            "Alerts" => {
+                                overview::show(ui, &sim, &ai::Analyst::default(), &mut Default::default());
+                            }
+                            _ => {
+                                simulation::show(ui, &mut state);
+                            }
+                        }
+                        if ui.min_rect().width() > width + 1. {
+                            overflow.push((page, width, ui.min_rect().width()));
+                        }
+                    });
+                    output.textures_delta.clear();
+                }
+            }
+        }
+        assert!(overflow.is_empty(), "Overflow: {overflow:?}");
+    }
+}

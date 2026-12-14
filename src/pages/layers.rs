@@ -6,15 +6,13 @@ use eframe::egui::{self, RichText, Ui};
 
 pub struct State {
     layer: usize,
+    jump: bool,
     machine: Option<&'static str>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self {
-            layer: 2,
-            machine: None,
-        }
+        Self { layer: 2, jump: false, machine: None }
     }
 }
 
@@ -30,17 +28,11 @@ pub const LAYERS: [Layer; 5] = [
         name: "Wafer prep",
         purpose: "Check cleanroom conditions and pattern the wafer.",
         assets: &["CLN-01", "EBL-01"],
-        inputs: &[
-            "Silicon wafers",
-            "Sapphire wafers",
-            "E-beam resist ZEP520A",
-            "PMMA A4 resist",
-            "Isopropanol",
-        ],
+        inputs: &["Silicon wafers", "Sapphire wafers", "E-beam resist ZEP520A", "PMMA A4 resist", "Isopropanol"],
     },
     Layer {
-        name: "Films & etch",
-        purpose: "Monitor metal deposition, junction formation and etching.",
+        name: "Coating & etch",
+        purpose: "Coat the wafer and remove unwanted material.",
         assets: &["SPT-01", "EVP-01", "ICP-01"],
         inputs: &[
             "Niobium sputter target",
@@ -52,20 +44,20 @@ pub const LAYERS: [Layer; 5] = [
     },
     Layer {
         name: "Assembly",
-        purpose: "Cut the wafer into dies, bond the chips and prepare packages for testing.",
-        assets: &["DCR-01", "FCB-01"],
+        purpose: "Cut the wafer into chips and join them for testing.",
+        assets: &["DCR-01", "FCB-01", "WB-01"],
         inputs: &["Indium bump-bond wire", "OFHC copper sample holders"],
     },
     Layer {
-        name: "Cryogenics",
-        purpose: "Check cooling and vacuum conditions on both test benches.",
-        assets: &["DR-01", "CMP-01", "DR-02", "CMP-02"],
+        name: "Cooling",
+        purpose: "Keep both test benches cold enough for QPU tests.",
+        assets: &["CMP-01", "DR-01", "CMP-02", "DR-02"],
         inputs: &["Liquid helium-4", "Helium-3 mixture"],
     },
     Layer {
         name: "QPU tests",
-        purpose: "Monitor control signals, readout and qubit health. Open Testing for individual serial numbers and pass criteria.",
-        assets: &["CTL-01", "AMP-01", "QPU-B1", "CTL-02", "AMP-02", "QPU-B2"],
+        purpose: "Send test signals and check how the QPU responds.",
+        assets: &["CTL-01", "QPU-B1", "AMP-01", "VNA-01", "CTL-02", "QPU-B2", "AMP-02", "VNA-02"],
         inputs: &["NbTi superconducting coax", "Cryogenic attenuators"],
     },
 ];
@@ -75,9 +67,7 @@ impl Layer {
         sim.machines.iter().filter(|m| self.assets.contains(&m.id))
     }
     fn materials<'a>(&'a self, sim: &'a Sim) -> impl Iterator<Item = &'a Material> {
-        sim.materials
-            .iter()
-            .filter(|m| self.inputs.contains(&m.name))
+        sim.materials.iter().filter(|m| self.inputs.contains(&m.name))
     }
 }
 
@@ -105,11 +95,7 @@ pub fn recent(sim: &Sim, layer: &Layer) -> Vec<String> {
     for m in layer.machines(sim).filter(|m| !m.maintenance) {
         for x in &m.metrics {
             for (start, end, worst) in recoveries(x) {
-                let prefix = if x.history.front().is_some_and(|p| p[0] == start) {
-                    "at least "
-                } else {
-                    ""
-                };
+                let prefix = if x.history.front().is_some_and(|p| p[0] == start) { "at least " } else { "" };
                 events.push((end,format!("{} · {} returned to range {:.0} s ago after {prefix}{:.0} s outside limits. Worst reading {} (range {} to {}).",
                     m.id,x.label,sim.t-end,end-start,x.fmt(worst),x.fmt(x.lo),x.fmt(x.hi))));
             }
@@ -119,7 +105,7 @@ pub fn recent(sim: &Sim, layer: &Layer) -> Vec<String> {
     events.into_iter().map(|(_, s)| s).collect()
 }
 
-fn status(m: &Machine, facts: &[Finding]) -> (Level, &'static str) {
+pub(super) fn status(m: &Machine, facts: &[Finding]) -> (Level, &'static str) {
     if m.maintenance {
         return (Level::Neutral, "Maintenance");
     }
@@ -133,27 +119,58 @@ fn status(m: &Machine, facts: &[Finding]) -> (Level, &'static str) {
     (Level::Good, "In range")
 }
 
+pub fn affected(f: &Finding) -> Vec<usize> {
+    if f.key.starts_with("qpu:") {
+        return vec![4];
+    }
+    if let Some(area) = f.key.strip_prefix("staff:") {
+        return match area {
+            "Lithography" => vec![0],
+            "Deposition" | "Etch" => vec![1],
+            "Back-end" => vec![2],
+            "Cryo test" => vec![3, 4],
+            _ => vec![],
+        };
+    }
+    LAYERS
+        .iter()
+        .position(|l| {
+            l.assets.contains(&f.equipment.as_str())
+                || f.key.strip_prefix("material:").is_some_and(|name| l.inputs.contains(&name))
+        })
+        .into_iter()
+        .collect()
+}
+
+pub fn label(f: &Finding) -> String {
+    let indices = affected(f);
+    if indices.is_empty() {
+        return "Whole plant".into();
+    }
+    indices.iter().map(|&i| format!("Layer {} · {}", i + 1, LAYERS[i].name)).collect::<Vec<_>>().join(" / ")
+}
+
+impl State {
+    pub fn select(&mut self, layer: usize, id: &str) {
+        self.layer = layer;
+        self.jump = true;
+        self.machine = LAYERS[layer].assets.iter().copied().find(|&asset| asset == id);
+    }
+}
+
 pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
     let facts = findings::detect(sim);
-    theme::title(ui, "Assembly & testing");
+    if std::mem::take(&mut state.jump) {
+        ui.scroll_to_cursor(Some(egui::Align::Min));
+    }
+    theme::title(ui, "Production layers");
     if ui.available_width() < 805. {
         egui::ComboBox::from_id_salt("layer_picker")
             .width(ui.available_width())
-            .selected_text(format!(
-                "Layer {} · {}",
-                state.layer + 1,
-                LAYERS[state.layer].name
-            ))
+            .selected_text(format!("Layer {} · {}", state.layer + 1, LAYERS[state.layer].name))
             .show_ui(ui, |ui| {
                 for (i, l) in LAYERS.iter().enumerate() {
-                    if ui
-                        .selectable_value(
-                            &mut state.layer,
-                            i,
-                            format!("Layer {} · {}", i + 1, l.name),
-                        )
-                        .changed()
-                    {
+                    if ui.selectable_value(&mut state.layer, i, format!("Layer {} · {}", i + 1, l.name)).changed() {
                         state.machine = None;
                     }
                 }
@@ -171,22 +188,15 @@ pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
                 let selected = i == state.layer;
                 let response = theme::row(cell, level, selected, |ui| {
                     ui.spacing_mut().item_spacing.y = 3.;
-                    ui.label(RichText::new(format!("Layer {}", i + 1)).size(14.).color(
-                        if selected {
-                            theme::ACCENT
-                        } else {
-                            theme::SECONDARY
-                        },
-                    ));
+                    ui.label(RichText::new(format!("Layer {}", i + 1)).size(14.).color(if selected {
+                        theme::ACCENT
+                    } else {
+                        theme::SECONDARY
+                    }));
                     ui.label(RichText::new(l.name).family(theme::bold()).size(16.));
                 });
                 if selected {
-                    cell.painter().rect_stroke(
-                        response.rect,
-                        6,
-                        egui::Stroke::new(1.5, theme::ACCENT),
-                        egui::StrokeKind::Inside,
-                    );
+                    cell.painter().rect_stroke(response.rect, 6, egui::Stroke::new(1.5, theme::ACCENT), egui::StrokeKind::Inside);
                 }
                 if response.clicked() {
                     state.layer = i;
@@ -198,16 +208,10 @@ pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
     let l = &LAYERS[state.layer];
     ui.label(secondary(l.purpose));
     ui.add_space(8.);
-    let alerts: Vec<_> = facts
-        .iter()
-        .filter(|f| f.metric_ref.is_some() && l.assets.contains(&f.equipment.as_str()))
-        .collect();
+    let alerts: Vec<_> = facts.iter().filter(|f| f.metric_ref.is_some() && l.assets.contains(&f.equipment.as_str())).collect();
     let mut materials: Vec<_> = l.materials(sim).collect();
     materials.sort_by_key(|m| m.stock());
-    let shortages = materials
-        .iter()
-        .filter(|m| m.stock() <= Stock::Short)
-        .count();
+    let shortages = materials.iter().filter(|m| m.stock() <= Stock::Short).count();
     if state.layer == 4 {
         let count = |v| sim.qpus.iter().filter(|q| q.verdict == v).count();
         ui.label(format!(
@@ -218,121 +222,70 @@ pub fn show(ui: &mut Ui, sim: &Sim, state: &mut State) {
         ));
     }
     ui.push_id(state.layer, |ui| {
-        if let Some(first) = alerts.first() {
-            let title = if first.watch {
-                "Early warning"
-            } else {
-                "Outside limits"
-            };
-            theme::word(ui, first.level, &format!("{title} · {}", first.equipment));
-            ui.label(&first.text);
-            if alerts.len() > 1 {
-                ui.collapsing(format!("{} more sensor alerts", alerts.len() - 1), |ui| {
-                    for f in &alerts[1..] {
-                        ui.label(&f.text);
-                    }
-                });
-            }
-        }
-        for m in materials.iter().take(shortages) {
-            theme::word(
-                ui,
-                m.stock().level(),
-                &format!("{} · short by {} {}", m.name, m.needed - m.on_hand, m.unit),
-            );
+        super::machine_map::show(ui, l, sim, &facts, &mut state.machine);
+        ui.label(secondary("Select a machine to see its readings."));
+        if let Some(machine) = l.machines(sim).find(|m| Some(m.id) == state.machine) {
+            super::equipment::detail(ui, machine, sim.t);
         }
         ui.add_space(8.);
         theme::split(
             ui,
             0.5,
             |ui| {
-                theme::section(ui, "Equipment");
-                for m in l.machines(sim) {
-                    let (level, label) = status(m, &facts);
-                    let open = state.machine == Some(m.id);
-                    if theme::row(ui, level, open, |ui| {
-                        theme::row_head(ui, m.name, 16., level, label);
-                        let x = m.headline();
-                        let value = if m.maintenance {
-                            "Unavailable".into()
-                        } else {
-                            format!("{} {}", x.label, x.fmt(x.value))
-                        };
-                        ui.label(secondary(format!("{} · {value}", m.id)));
-                        ui.label(
-                            RichText::new(if open {
-                                "Hide readings"
-                            } else {
-                                "Show readings"
-                            })
-                            .size(14.)
-                            .color(theme::ACCENT),
-                        );
-                    })
-                    .clicked()
-                    {
-                        state.machine = if open { None } else { Some(m.id) };
-                    }
-                    if open {
-                        super::equipment::detail(ui, m, sim.t);
-                    }
+                theme::section(ui, "What needs attention");
+                if alerts.is_empty() && shortages == 0 {
+                    ui.label(secondary("No sensor warnings or shortages."));
                 }
+                for f in alerts.iter().take(2) {
+                    theme::word(ui, f.level, &super::overview::headline(f, sim));
+                }
+                if alerts.len() > 2 {
+                    ui.collapsing(format!("{} more alerts", alerts.len() - 2), |ui| {
+                        for f in &alerts[2..] {
+                            ui.label(super::overview::headline(f, sim));
+                        }
+                    });
+                }
+                for m in materials.iter().take(shortages) {
+                    theme::word(ui, m.stock().level(), &format!("{} · short by {} {}", m.name, m.needed - m.on_hand, m.unit));
+                }
+                let events = recent(sim, l);
+                egui::CollapsingHeader::new(format!("Recovered in the last 10 min ({})", events.len()))
+                    .id_salt("recoveries")
+                    .show(ui, |ui| {
+                        if events.is_empty() {
+                            ui.label(secondary("No readings returned to range in this window."));
+                        }
+                        for e in events {
+                            ui.label(e);
+                        }
+                    });
             },
             |ui| {
                 theme::section(ui, "Materials");
-                for m in materials
-                    .iter()
-                    .take_while(|m| m.stock() != Stock::Available)
-                {
+                for m in materials.iter().take_while(|m| m.stock() != Stock::Available) {
                     let stock = m.stock();
-                    egui::Frame::new()
-                        .fill(theme::SURFACE)
-                        .corner_radius(6)
-                        .inner_margin(12)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            theme::row_head(ui, m.name, 16., stock.level(), stock.label());
-                            ui.label(secondary(format!(
-                                "{} {} available · {} {} needed",
-                                m.on_hand, m.unit, m.needed, m.unit
-                            )));
-                        });
+                    egui::Frame::new().fill(theme::SURFACE).corner_radius(6).inner_margin(12).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        theme::row_head(ui, m.name, 16., stock.level(), stock.label());
+                        ui.label(secondary(format!("{} {} available · {} {} needed", m.on_hand, m.unit, m.needed, m.unit)));
+                    });
                 }
-                ui.collapsing(
-                    format!("All materials and deliveries ({})", materials.len()),
-                    |ui| {
-                        for m in &materials {
-                            ui.label(RichText::new(m.name).family(theme::medium()));
-                            ui.label(secondary(m.spec));
-                            ui.label(format!(
-                                "{} {} available · {} {} needed",
-                                m.on_hand, m.unit, m.needed, m.unit
-                            ));
-                            ui.label(secondary(format!(
-                                "Reorder at {} {} · Delivery {}",
-                                m.reorder_at,
-                                m.unit,
-                                m.next_delivery.unwrap_or("unscheduled")
-                            )));
-                            ui.separator();
-                        }
-                    },
-                );
-                ui.add_space(10.);
-                let events = recent(sim, l);
-                egui::CollapsingHeader::new(format!(
-                    "Recovered in the last 10 min ({})",
-                    events.len()
-                ))
-                .id_salt("recoveries")
-                .show(ui, |ui| {
-                    if events.is_empty() {
-                        ui.label(secondary("No readings returned to range in this window."));
-                    }
-                    for e in events {
-                        ui.label(e);
+                ui.collapsing(format!("All materials and deliveries ({})", materials.len()), |ui| {
+                    for m in &materials {
+                        ui.label(RichText::new(m.name).family(theme::medium()));
+                        ui.label(secondary(m.spec));
+                        ui.label(format!("{} {} available · {} {} needed", m.on_hand, m.unit, m.needed, m.unit));
+                        ui.label(secondary(format!(
+                            "Reorder at {} {} · Delivery {}",
+                            m.reorder_at,
+                            m.unit,
+                            m.next_delivery.unwrap_or("unscheduled")
+                        )));
+                        ui.separator();
                     }
                 });
+                ui.add_space(10.);
             },
         );
     });
@@ -345,19 +298,11 @@ mod tests {
     fn compressor_warning_becomes_an_active_breach() {
         let mut sim = Sim::new();
         let id = "CMP-02/Cooling water out";
-        assert!(
-            findings::detect(&sim)
-                .iter()
-                .any(|f| f.key == format!("watch:{id}"))
-        );
+        assert!(findings::detect(&sim).iter().any(|f| f.key == format!("watch:{id}")));
         for _ in 0..600 {
             sim.step();
         }
-        assert!(
-            findings::detect(&sim)
-                .iter()
-                .any(|f| f.key == format!("metric:{id}"))
-        );
+        assert!(findings::detect(&sim).iter().any(|f| f.key == format!("metric:{id}")));
     }
 
     #[test]
@@ -365,22 +310,26 @@ mod tests {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let sim = Sim::new();
-        for width in [480., 1100.] {
+        for width in [420., 480., 805., 1100.] {
             for layer in 0..LAYERS.len() {
-                let mut state = State {
-                    layer,
-                    machine: None,
-                };
+                let mut state = State { layer, jump: false, machine: None };
                 let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(width, 900.),
-                    )),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.))),
                     ..Default::default()
                 };
-                let mut output = ctx.run_ui(input, |ui| show(ui, &sim, &mut state));
+                let mut rendered_width = 0.;
+                let mut output = ctx.run_ui(input, |ui| {
+                    show(ui, &sim, &mut state);
+                    rendered_width = ui.min_rect().width();
+                });
                 output.textures_delta.clear();
-                assert!(!output.shapes.is_empty());
+                assert!(rendered_width <= width + 1., "Layer {layer} exceeds {width} with {rendered_width}");
+                for id in LAYERS[layer].assets {
+                    assert!(
+                        output.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(t) if t.galley.text()==*id)),
+                        "Missing {id}"
+                    );
+                }
                 assert!(state.machine.is_none());
             }
         }
@@ -390,20 +339,10 @@ mod tests {
     fn layers_cover_inventory_and_monitors_once() {
         let sim = Sim::new();
         for m in &sim.machines {
-            assert_eq!(
-                LAYERS.iter().filter(|l| l.assets.contains(&m.id)).count(),
-                1,
-                "{}",
-                m.id
-            );
+            assert_eq!(LAYERS.iter().filter(|l| l.assets.contains(&m.id)).count(), 1, "{}", m.id);
         }
         for m in &sim.materials {
-            assert_eq!(
-                LAYERS.iter().filter(|l| l.inputs.contains(&m.name)).count(),
-                1,
-                "{}",
-                m.name
-            );
+            assert_eq!(LAYERS.iter().filter(|l| l.inputs.contains(&m.name)).count(), 1, "{}", m.name);
         }
         for l in LAYERS {
             assert_eq!(l.machines(&sim).count(), l.assets.len());
@@ -415,16 +354,7 @@ mod tests {
         let mut sim = Sim::new();
         let x = &mut sim.machines[0].metrics[0];
         let (lo, hi) = (x.lo, x.hi);
-        x.history = [
-            [0., lo],
-            [1., lo - 1.],
-            [2., lo - 2.],
-            [3., lo],
-            [4., hi + 1.],
-            [5., hi],
-            [6., hi + 2.],
-        ]
-        .into();
+        x.history = [[0., lo], [1., lo - 1.], [2., lo - 2.], [3., lo], [4., hi + 1.], [5., hi], [6., hi + 2.]].into();
         assert_eq!(recoveries(x), vec![(1., 3., lo - 2.), (4., 5., hi + 1.)]);
     }
 }
